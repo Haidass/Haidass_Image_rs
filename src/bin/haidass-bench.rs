@@ -1,10 +1,10 @@
-//! Micro-benchmark & numerical accuracy verification for Q8K128 / Q4K128 AVX-VNNI GEMM kernels.
+//! Micro-benchmark & numerical accuracy verification for Q8K128 / Q4K128 CPU GEMM kernels.
 
 use haidass_image_rs::format::{QuantMatrixView, TensorDType};
 use haidass_image_rs::rng::Rng;
 use haidass_image_rs::simd::{
-    axpy4_f32, dot4_f32, linear, matmul_f32, pack_attn_k_q8, pack_attn_v_q8, pack_q4k128,
-    pack_q8k128, sdpa_vnni_qchunk, softmax_inplace, swiglu_row, ActQuantBuf,
+    ActQuantBuf, axpy4_f32, dot4_f32, linear, matmul_f32, pack_attn_k_q8, pack_attn_v_q8,
+    pack_q4k128, pack_q8k128, quantized_backend, sdpa_qchunk, softmax_inplace, swiglu_row,
 };
 use rayon::prelude::*;
 use std::time::Instant;
@@ -96,9 +96,9 @@ fn main() {
             .unwrap();
     }
     println!(
-        "haidass-bench | threads={} | avxvnni={}",
+        "haidass-bench | threads={} | quantized backend={}",
         rayon::current_num_threads(),
-        std::arch::is_x86_feature_detected!("avxvnni")
+        quantized_backend()
     );
     // Exact DiT CFG-batched GEMM shapes!
     bench_shape(2048, 3456, 1152, 8); // Fused QKV
@@ -183,9 +183,9 @@ fn main() {
     }
     let sdpa_ms = ts.elapsed().as_secs_f64() * 1000.0 / 5.0;
 
-    // Benchmark AVX-VNNI SageAttention vs F32 SDPA!
-    let mut out_vnni = vec![0.0f32; heads * cells * d];
-    let run_sdpa_vnni = |out_v: &mut [f32]| {
+    // Benchmark quantized attention vs F32 SDPA!
+    let mut out_quantized = vec![0.0f32; heads * cells * d];
+    let run_sdpa_quantized = |out_v: &mut [f32]| {
         let packed: Vec<(Vec<u8>, Vec<u8>)> = (0..heads)
             .into_par_iter()
             .map(|h| {
@@ -204,7 +204,15 @@ fn main() {
             let qm = (cells - q0).min(q_tile_v);
             let qh = &q[(h * cells + q0) * d..(h * cells + q0 + qm) * d];
             let mut chunk = vec![0.0f32; qm * d];
-            sdpa_vnni_qchunk(qh, qm, &packed[h].0, &packed[h].1, kv_len, scale, &mut chunk);
+            sdpa_qchunk(
+                qh,
+                qm,
+                &packed[h].0,
+                &packed[h].1,
+                kv_len,
+                scale,
+                &mut chunk,
+            );
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     chunk.as_ptr(),
@@ -214,17 +222,17 @@ fn main() {
             }
         });
     };
-    run_sdpa_vnni(&mut out_vnni);
+    run_sdpa_quantized(&mut out_quantized);
     let tv = Instant::now();
     for _ in 0..8 {
-        run_sdpa_vnni(&mut out_vnni);
+        run_sdpa_quantized(&mut out_quantized);
     }
-    let sdpa_vnni_ms = tv.elapsed().as_secs_f64() * 1000.0 / 8.0;
+    let sdpa_quantized_ms = tv.elapsed().as_secs_f64() * 1000.0 / 8.0;
     let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
     for i in 0..out.len() {
-        dot += out[i] as f64 * out_vnni[i] as f64;
+        dot += out[i] as f64 * out_quantized[i] as f64;
         na += out[i] as f64 * out[i] as f64;
-        nb += out_vnni[i] as f64 * out_vnni[i] as f64;
+        nb += out_quantized[i] as f64 * out_quantized[i] as f64;
     }
     let sdpa_cos = dot / (na.sqrt() * nb.sqrt());
 
@@ -241,11 +249,11 @@ fn main() {
     }
     let swiglu_ms = tsw.elapsed().as_secs_f64() * 1000.0 / 10.0;
     println!(
-        "SDPA F32  18H: {:5.2} ms/layer ({:.2} s/step)\nSDPA VNNI 18H: {:5.2} ms/layer ({:.2} s/step, cos={:.6}) | SwiGLU: {:4.2} ms/layer",
+        "SDPA F32  18H: {:5.2} ms/layer ({:.2} s/step)\nSDPA quantized 18H: {:5.2} ms/layer ({:.2} s/step, cos={:.6}) | SwiGLU: {:4.2} ms/layer",
         sdpa_ms,
         sdpa_ms * 34.0 / 1000.0,
-        sdpa_vnni_ms,
-        sdpa_vnni_ms * 34.0 / 1000.0,
+        sdpa_quantized_ms,
+        sdpa_quantized_ms * 34.0 / 1000.0,
         sdpa_cos,
         swiglu_ms,
     );

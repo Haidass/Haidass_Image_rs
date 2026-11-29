@@ -1,4 +1,4 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -266,24 +266,22 @@ pub struct HimgFile {
 }
 
 impl HimgFile {
+    /// Opens a v1 weight bundle. Its backing file must remain unchanged while mapped.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
         let file = File::open(path.as_ref())
             .with_context(|| format!("Failed to open {}", path.as_ref().display()))?;
         let mmap = unsafe { Mmap::map(&file)? };
-        if mmap.len() < 16 || &mmap[0..8] != MAGIC {
-            bail!("Invalid HIMG file magic");
-        }
-        let hdr_len = u64::from_le_bytes(mmap[8..16].try_into()?) as usize;
-        let header: FileHeader = serde_json::from_slice(&mmap[16..16 + hdr_len])?;
-        let mut index = HashMap::with_capacity(header.tensors.len());
-        for (i, t) in header.tensors.iter().enumerate() {
-            index.insert(t.name.clone(), i);
-        }
+        let (header, index) = parse_header(&mmap)?;
         Ok(Self {
             mmap,
             header,
             index,
         })
+    }
+
+    #[cfg(haidass_coreml)]
+    pub(crate) fn mapped_bytes(&self) -> &[u8] {
+        &self.mmap
     }
 
     pub fn has(&self, name: &str) -> bool {
@@ -295,12 +293,20 @@ impl HimgFile {
             .index
             .get(name)
             .with_context(|| format!("Missing tensor '{name}'"))?;
-        Ok(&self.header.tensors[idx])
+        self.header
+            .tensors
+            .get(idx)
+            .filter(|tensor| tensor.name == name)
+            .with_context(|| format!("Missing tensor '{name}'"))
     }
 
     pub fn raw_bytes(&self, name: &str) -> Result<(&TensorMeta, &[u8])> {
         let meta = self.meta(name)?;
-        let slice = &self.mmap[meta.offset..meta.offset + meta.nbytes];
+        let slice = meta
+            .offset
+            .checked_add(meta.nbytes)
+            .and_then(|end| self.mmap.get(meta.offset..end))
+            .with_context(|| format!("Tensor '{name}' payload is outside the HIMG file"))?;
         Ok((meta, slice))
     }
 
@@ -309,7 +315,10 @@ impl HimgFile {
         if meta.dtype != TensorDType::F32 {
             bail!("Tensor '{name}' is {:?}, expected F32", meta.dtype);
         }
-        Ok((meta, bytemuck::cast_slice(bytes)))
+        let values = bytemuck::try_cast_slice(bytes).map_err(|err| {
+            anyhow::anyhow!("Tensor '{name}' has an invalid F32 payload: {err:?}")
+        })?;
+        Ok((meta, values))
     }
 
     pub fn quantized_matrix(&self, name: &str) -> Result<QuantMatrixView<'_>> {
@@ -317,14 +326,111 @@ impl HimgFile {
         if meta.shape.len() < 2 {
             bail!("Tensor '{name}' shape {:?} is not 2D+", meta.shape);
         }
+        if meta.dtype == TensorDType::EmbQ8 {
+            bail!("Tensor '{name}' is an embedding, not a matrix weight");
+        }
         let n = meta.shape[0];
-        let k: usize = meta.shape[1..].iter().product();
+        let k = element_count(&meta.shape[1..])
+            .with_context(|| format!("Tensor '{name}' matrix width overflows"))?;
         Ok(QuantMatrixView {
             dtype: meta.dtype,
             n,
             k,
             data: bytes,
         })
+    }
+}
+
+fn parse_header(bytes: &[u8]) -> Result<(FileHeader, HashMap<String, usize>)> {
+    ensure!(
+        bytes.len() >= 16 && &bytes[..8] == MAGIC,
+        "Invalid HIMG file magic"
+    );
+    let len = usize::try_from(u64::from_le_bytes(bytes[8..16].try_into()?))?;
+    let end = 16usize
+        .checked_add(len)
+        .filter(|&end| end <= bytes.len())
+        .context("HIMG header extends beyond the file")?;
+    let header: FileHeader =
+        serde_json::from_slice(&bytes[16..end]).context("Invalid HIMG header")?;
+    ensure!(
+        header.version == 1,
+        "Unsupported HIMG version {}",
+        header.version
+    );
+
+    let mut index = HashMap::with_capacity(header.tensors.len());
+    let mut ranges = Vec::with_capacity(header.tensors.len());
+    for (i, tensor) in header.tensors.iter().enumerate() {
+        let name = &tensor.name;
+        let expected = tensor_byte_len(tensor)
+            .with_context(|| format!("Tensor '{name}' has invalid dimensions"))?;
+        ensure!(
+            tensor.nbytes == expected,
+            "Tensor '{name}' has {} bytes, expected {expected}",
+            tensor.nbytes
+        );
+        ensure!(
+            tensor.offset >= end && tensor.offset.is_multiple_of(ALIGN),
+            "Tensor '{name}' has an invalid HIMG offset"
+        );
+        let tensor_end = tensor
+            .offset
+            .checked_add(tensor.nbytes)
+            .filter(|&tensor_end| tensor_end <= bytes.len())
+            .with_context(|| format!("Tensor '{name}' payload is outside the HIMG file"))?;
+        ensure!(
+            index.insert(name.clone(), i).is_none(),
+            "Duplicate HIMG tensor '{name}'"
+        );
+        if tensor.nbytes != 0 {
+            ranges.push((tensor.offset, tensor_end, name));
+        }
+    }
+    ranges.sort_unstable_by_key(|range| range.0);
+    for pair in ranges.windows(2) {
+        ensure!(
+            pair[0].1 <= pair[1].0,
+            "Overlapping HIMG tensors '{}' and '{}'",
+            pair[0].2,
+            pair[1].2
+        );
+    }
+    Ok((header, index))
+}
+
+fn element_count(shape: &[usize]) -> Option<usize> {
+    shape
+        .iter()
+        .try_fold(1usize, |count, &dim| count.checked_mul(dim))
+}
+
+fn tensor_byte_len(tensor: &TensorMeta) -> Option<usize> {
+    match tensor.dtype {
+        TensorDType::F32 => element_count(&tensor.shape)?.checked_mul(size_of::<f32>()),
+        TensorDType::EmbQ8 => {
+            let [rows, cols] = *tensor.shape.as_slice() else {
+                return None;
+            };
+            rows.checked_mul(cols.checked_add(size_of::<f32>())?)
+        }
+        TensorDType::Q8K128 | TensorDType::Q4K128 => {
+            let [n, rest @ ..] = tensor.shape.as_slice() else {
+                return None;
+            };
+            if rest.is_empty() {
+                return None;
+            }
+            let k = element_count(rest)?;
+            let block_bytes = if tensor.dtype == TensorDType::Q8K128 {
+                Q8K128_BLOCK_BYTES
+            } else {
+                Q4K128_BLOCK_BYTES
+            };
+            n.div_ceil(NR_TILE)
+                .checked_mul(k.div_ceil(GROUP_SIZE))?
+                .checked_mul(block_bytes)
+        }
     }
 }
 
@@ -339,4 +445,59 @@ pub struct QuantMatrixView<'a> {
 #[inline]
 pub const fn align_up(v: usize, align: usize) -> usize {
     (v + align - 1) & !(align - 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks_tensor_layout_before_exposing_mapped_bytes() {
+        let tensor = TensorMeta {
+            name: "weights".into(),
+            dtype: TensorDType::Q8K128,
+            shape: vec![13, 200],
+            offset: 512,
+            nbytes: 2 * Q8K128_BLOCK_BYTES,
+        };
+        let mut header = FileHeader {
+            version: 1,
+            quant_mode: "q8".into(),
+            metadata: HashMap::new(),
+            tensors: vec![tensor.clone()],
+        };
+        let encode = |header: &FileHeader| {
+            let json = serde_json::to_vec(header).unwrap();
+            let mut bytes = MAGIC.to_vec();
+            bytes.extend((json.len() as u64).to_le_bytes());
+            bytes.extend(json);
+            bytes.resize(tensor.offset + tensor.nbytes, 0);
+            bytes
+        };
+        let check = |header: &FileHeader, message: &str| {
+            let error = parse_header(&encode(header)).unwrap_err();
+            assert!(format!("{error:#}").contains(message), "{error:#}");
+        };
+
+        let mut bytes = encode(&header);
+        assert_eq!(parse_header(&bytes).unwrap().1["weights"], 0);
+        bytes[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(parse_header(&bytes).is_err());
+
+        header.tensors[0].nbytes -= 1;
+        check(&header, "expected");
+        header.tensors[0] = tensor.clone();
+        header.tensors[0].offset += 1;
+        check(&header, "invalid HIMG offset");
+        header.tensors[0].offset += ALIGN - 1;
+        check(&header, "outside the HIMG file");
+        header.tensors[0] = tensor.clone();
+        header.tensors[0].shape = vec![13, usize::MAX, 2];
+        check(&header, "invalid dimensions");
+        header.tensors[0] = tensor.clone();
+        header.tensors.push(tensor.clone());
+        check(&header, "Duplicate HIMG tensor");
+        header.tensors[1].name = "overlap".into();
+        check(&header, "Overlapping HIMG tensors");
+    }
 }

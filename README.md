@@ -1,6 +1,45 @@
 # haidass-image-rs
 
-Pure-Rust, zero-Python-runtime CPU inference engine and weight quantizer for [`DALabCommunity/Haidass-Image-Instruct`](https://huggingface.co/DALabCommunity/Haidass-Image-Instruct) (`Qwen-Image-2.1` 0.6B single-stream DiT + `Qwen/Qwen3-0.6B` text encoder + `AutoencoderKLQwenImage21` VAE + on-demand rank-128 Writing LoRA).
+Rust CPU inference engine and weight quantizer for [`DALabCommunity/Haidass-Image-Instruct`](https://huggingface.co/DALabCommunity/Haidass-Image-Instruct) (`Qwen-Image-2.1` 0.6B single-stream DiT + `Qwen/Qwen3-0.6B` text encoder + `AutoencoderKLQwenImage21` VAE + on-demand rank-128 Writing LoRA). It runs without a Python runtime.
+
+## Architecture
+
+![Engine architecture. Safetensors are converted to .himg weights, then the inference CLI uses those weights and a prompt to produce a PNG. The benchmark exercises the CPU kernels.](docs/images/engine-architecture.png)
+
+The converter writes memory-mapped `.himg` bundles. Inference dispatches the same packed weights to Apple Silicon, x86-64, or scalar CPU kernels.
+
+![Model architecture. Qwen3-0.6B encodes the prompt, a 34-block single-stream DiT denoises seeded latents, and the VAE decodes them into RGB. An optional pre-merged Writing LoRA supplies alternate DiT weights.](docs/images/model-architecture.png)
+
+The DiT reuses the text prefix KV cache during sampling. Quoted text selects the pre-merged Writing LoRA bundle when it is available. The fox in the diagram is an illustration.
+
+## Apple Silicon
+
+Build and run natively in an arm64 terminal with Rust 1.100.0.
+
+```sh
+cargo build --locked --release
+./target/release/haidass-bench 8
+./target/release/haidass-convert \
+  --model-dir models/Haidass-Image-Instruct \
+  --text-encoder-dir models/Qwen3-0.6B \
+  --quant q8 --output models/haidass-q8.himg
+./target/release/haidass-infer 'A red fox in a frosted field' \
+  --model models/haidass-q8.himg --seed 71204 --preset balanced --output fox.png
+```
+
+The macOS arm64 build selects NEON USDOT on CPUs with I8MM, NEON SDOT on CPUs with DotProd, and scalar kernels when neither dot-product path is available. These kernels accelerate Q8/Q4 linear layers, quantized attention, and the VAE's quantized convolutions. Larger FP32 matrix multiplications use Apple's Accelerate BLAS. The startup line reports the selected quantized backend. Existing `.himg` bundles work without reconversion. All of these paths run on the CPU.
+
+An experimental Core ML backend is available on macOS 15 and newer. It runs all 34 image-token denoising blocks with CPU and Neural Engine enabled. See [Core ML export, usage, and measurements](docs/coreml.md).
+
+### Apple M4 microbenchmarks
+
+Release builds compiled with Rust 1.100.0 and run with 8 Rayon threads. The scalar baseline is the upstream kernel on the same M4.
+
+| Workload | Scalar | Apple M4 USDOT | Speedup |
+|---|---:|---:|---:|
+| Fused QKV GEMM (2048 × 3456 × 1152), Q8 | 175.99 ms | 11.24 ms | 15.7× |
+| Fused QKV GEMM (2048 × 3456 × 1152), Q4 | 193.43 ms | 12.88 ms | 15.0× |
+| 18-head quantized attention, 1024 queries × 1056 keys | 136.64 ms | 20.19 ms | 6.8× |
 
 ## Key Engineering & Optimization Highlights
 
@@ -58,8 +97,7 @@ cargo build --locked --release
 ```
 
 The Windows x86-64 and Linux GNU x86-64 builds do not use `target-cpu=native`.
-The documented timings were measured on one Windows AVX-VNNI machine; they are not
-a general minimum-system requirement or a benchmark for other platforms.
+The end-to-end timings above were measured on one Windows AVX-VNNI machine.
 Engine archives are independent of model data. See [model provenance and format](docs/model-weights.md)
 before downloading or converting weights.
 

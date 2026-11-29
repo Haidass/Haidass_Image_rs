@@ -12,7 +12,6 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTFLAGS: '-C target-cpu=x86-64'
   TOOLCHAIN: '1.100.0'
 
 jobs:
@@ -28,15 +27,27 @@ jobs:
             target: x86_64-pc-windows-msvc
             extension: .exe
             archive: zip
+            rustflags: '-C target-cpu=x86-64'
+            features: ''
           - runner: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             extension: ''
             archive: tar.gz
+            rustflags: '-C target-cpu=x86-64'
+            features: ''
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            extension: ''
+            archive: tar.gz
+            rustflags: ''
+            features: coreml
     defaults:
       run:
         shell: pwsh
     env:
       TARGET: ${{ matrix.target }}
+      RUSTFLAGS: ${{ matrix.rustflags }}
+      ENGINE_FEATURES: ${{ matrix.features }}
       EXE_EXTENSION: ${{ matrix.extension }}
       ARCHIVE_EXTENSION: ${{ matrix.archive }}
     steps:
@@ -49,9 +60,17 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           rustc "+$env:TOOLCHAIN" --version --verbose
       - name: Test
-        run: cargo "+$env:TOOLCHAIN" test --locked --all-targets --target $env:TARGET
+        run: |
+          $features = @()
+          if ($env:ENGINE_FEATURES) { $features = @('--features', $env:ENGINE_FEATURES) }
+          cargo "+$env:TOOLCHAIN" test --locked --all-targets --target $env:TARGET @features
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Build release binaries
-        run: cargo "+$env:TOOLCHAIN" build --locked --release --bins --target $env:TARGET
+        run: |
+          $features = @()
+          if ($env:ENGINE_FEATURES) { $features = @('--features', $env:ENGINE_FEATURES) }
+          cargo "+$env:TOOLCHAIN" build --locked --release --bins --target $env:TARGET @features
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Smoke-test the release executables
         run: |
           foreach ($binary in @('haidass-infer', 'haidass-convert')) {
@@ -59,6 +78,10 @@ jobs:
             $helpOutput = & $path --help
             if ($LASTEXITCODE -ne 0 -or ($helpOutput -join "`n") -notmatch 'Usage:') {
               throw "$binary --help failed"
+            }
+            if ($binary -eq 'haidass-infer' -and $env:ENGINE_FEATURES -eq 'coreml' -and
+                ($helpOutput -join "`n") -notmatch '--coreml-dit') {
+              throw 'The macOS release engine is missing its Core ML backend'
             }
           }
       - name: Package engine and checksum
@@ -83,13 +106,19 @@ jobs:
           New-Item -ItemType Directory -Path "staging/$stem/licenses", "staging/$stem/docs" | Out-Null
           Copy-Item -LiteralPath 'licenses/Apache-2.0.txt' -Destination "staging/$stem/licenses"
           Copy-Item -LiteralPath 'docs/model-weights.md' -Destination "staging/$stem/docs"
+          Copy-Item -LiteralPath 'docs/images' -Destination "staging/$stem/docs" -Recurse
+          Copy-Item -LiteralPath 'docs/coreml.md' -Destination "staging/$stem/docs"
+          if ($env:ENGINE_FEATURES -eq 'coreml') {
+            New-Item -ItemType Directory -Path "staging/$stem/tools/coreml" -Force | Out-Null
+            Copy-Item -LiteralPath 'tools/coreml/export_dit.py', 'tools/coreml/plan.py' -Destination "staging/$stem/tools/coreml"
+          }
           foreach ($notice in @('LICENSE', 'LICENSE.md', 'LICENSE.txt', 'NOTICE', 'NOTICE.md', 'NOTICE.txt')) {
             if (Test-Path -LiteralPath $notice -PathType Leaf) {
               Copy-Item -LiteralPath $notice -Destination "staging/$stem"
             }
           }
           @("Version: $version", "Source revision: $env:GITHUB_SHA", "Target: $env:TARGET",
-            "Rust toolchain: $env:TOOLCHAIN") | Set-Content "staging/$stem/BUILD-INFO.txt" -Encoding ascii
+            "Rust toolchain: $env:TOOLCHAIN", "Cargo features: $env:ENGINE_FEATURES") | Set-Content "staging/$stem/BUILD-INFO.txt" -Encoding ascii
           $archive = "$stem.$env:ARCHIVE_EXTENSION"
           if ($env:ARCHIVE_EXTENSION -eq 'zip') {
             Compress-Archive -LiteralPath "staging/$stem" -DestinationPath "dist/$archive"
@@ -134,8 +163,16 @@ jobs:
           prefix="haidass-image-rs-v$version"
           linux="$prefix-x86_64-unknown-linux-gnu.tar.gz"
           windows="$prefix-x86_64-pc-windows-msvc.zip"
+          macos="$prefix-aarch64-apple-darwin.tar.gz"
           cd dist
-          sha256sum --check --strict "$linux.sha256" "$windows.sha256"
-          gh release create "$RELEASE_TAG" "$linux" "$linux.sha256" "$windows" "$windows.sha256" \
-            --repo "$GH_REPO" --verify-tag --title "HAIDASS Image Rust Engine $version" --latest \
-            --notes "CPU engine, converter and benchmark for Windows x86-64 and Linux x86-64. These archives contain no model weights; see the project README for supported model sources."
+          sha256sum --check --strict "$linux.sha256" "$windows.sha256" "$macos.sha256"
+          cat > release-notes.md <<EOF
+          Standalone inference engine, converter, and benchmark for Windows x86-64, Linux x86-64, and macOS Apple Silicon.
+
+          The macOS arm64 archive includes NEON and Accelerate CPU kernels and an optional Core ML DiT backend for Apple Neural Engine on macOS 15 or newer. Use \`--coreml-dit\` with stages exported from your local .himg bundle. The archive includes the exporter and device-plan tool.
+
+          Engine archives contain executables and documentation. See the [Core ML guide](https://github.com/$GH_REPO/blob/$RELEASE_TAG/docs/coreml.md) for setup and measured performance, and [model files](https://github.com/$GH_REPO/blob/$RELEASE_TAG/docs/model-weights.md) for compatible weights.
+          EOF
+          gh release create "$RELEASE_TAG" "$linux" "$linux.sha256" "$windows" "$windows.sha256" "$macos" "$macos.sha256" \
+            --repo "$GH_REPO" --verify-tag --title "HAIDASS Image Rust Engine $version" --latest=false \
+            --notes-file release-notes.md

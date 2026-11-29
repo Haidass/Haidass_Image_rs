@@ -1,12 +1,15 @@
 //! Ultra-fast Rust CPU Inference Engine for DALabCommunity/Haidass-Image-Instruct.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use clap::{Parser, ValueEnum};
 use haidass_image_rs::dit::{DitModel, SampleConfig, Sampler, DIT_IN_CH};
+#[cfg(haidass_coreml)]
+use haidass_image_rs::dit::CoreMlDit;
 use haidass_image_rs::format::HimgFile;
 use haidass_image_rs::qwen3::{Qwen3Encoder, QWEN3_EOS_ID, QWEN3_MAX_LEN};
 use haidass_image_rs::rng::Rng;
 use haidass_image_rs::routing::route_prompt;
+use haidass_image_rs::simd::quantized_backend;
 use haidass_image_rs::vae::VaeDecoder;
 use image::{ImageBuffer, Rgb};
 use std::path::PathBuf;
@@ -31,7 +34,10 @@ enum Preset {
 }
 
 #[derive(Parser, Debug)]
-#[command(name = "haidass-infer", about = "Pure Rust AVX-VNNI CPU inference engine for Haidass-Image-Instruct")]
+#[command(
+    name = "haidass-infer",
+    about = "Rust CPU inference engine for Haidass-Image-Instruct"
+)]
 struct Args {
     /// Text prompt (use quotes inside prompt to auto-activate writing LoRA + spelling)
     prompt: String,
@@ -95,10 +101,32 @@ struct Args {
     /// Optional path to dump final latent as raw f32 for diagnostics
     #[arg(long)]
     dump_latent: Option<PathBuf>,
+
+    /// Directory with compiled Core ML DiT stages and manifest.json
+    #[cfg(haidass_coreml)]
+    #[arg(long)]
+    coreml_dit: Option<PathBuf>,
+
+    /// Run the same Core ML stages with the CPU only
+    #[cfg(haidass_coreml)]
+    #[arg(long, requires = "coreml_dit")]
+    coreml_cpu_only: bool,
 }
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    ensure!(
+        args.resolution > 0
+            && args.resolution.is_multiple_of(16)
+            && u32::try_from(args.resolution).is_ok(),
+        "Resolution must be a positive multiple of 16 that fits in a PNG dimension"
+    );
+    let lat_side = args.resolution / 16;
+    let lat_len = lat_side
+        .checked_mul(lat_side)
+        .and_then(|cells| cells.checked_mul(DIT_IN_CH))
+        .and_then(|len| len.checked_mul(size_of::<f32>()).map(|_| len))
+        .context("Resolution overflows latent size")?;
 
     if let Some(t) = args.threads {
         rayon::ThreadPoolBuilder::new()
@@ -109,10 +137,9 @@ fn main() -> Result<()> {
 
     let t_total = Instant::now();
     println!(
-        "Haidass-Image-RS | threads={} | avxvnni={} | avx2={}",
+        "Haidass-Image-RS | threads={} | quantized backend={}",
         rayon::current_num_threads(),
-        cfg_avxvnni(),
-        cfg_avx2()
+        quantized_backend()
     );
 
     // 1. Prompt routing & spelling annotation
@@ -162,7 +189,7 @@ fn main() -> Result<()> {
 
     // 5. Select DiT model (base vs writing-LoRA merged)
     let writing_file_holder: Option<HimgFile>;
-    let dit = if use_writing {
+    let (dit_file, dit_prefix) = if use_writing {
         let w_path = args.writing_model.clone().or_else(|| {
             let stem = args.model.file_stem()?.to_str()?;
             let cand = args.model.with_file_name(format!("{stem}-writing.himg"));
@@ -171,31 +198,45 @@ fn main() -> Result<()> {
         if let Some(wp) = w_path {
             println!("Loading merged writing-LoRA backbone: {}", wp.display());
             writing_file_holder = Some(HimgFile::open(&wp)?);
-            DitModel::load(writing_file_holder.as_ref().unwrap(), "dit_writing")?
+            (writing_file_holder.as_ref().unwrap(), "dit_writing")
         } else {
             println!("Warning: quoted text detected but no writing-LoRA .himg found; falling back to base DiT.");
             writing_file_holder = None;
-            DitModel::load(&main_file, "dit")?
+            (&main_file, "dit")
         }
     } else {
         writing_file_holder = None;
-        DitModel::load(&main_file, "dit")?
+        (&main_file, "dit")
+    };
+    let dit = DitModel::load(dit_file, dit_prefix)?;
+    #[cfg(haidass_coreml)]
+    let mut coreml = if let Some(path) = &args.coreml_dit {
+        let started = Instant::now();
+        let backend = CoreMlDit::load(
+            path, dit_file, dit_prefix, lat_len / DIT_IN_CH, args.coreml_cpu_only,
+        )?;
+        let devices = if args.coreml_cpu_only { "CPU only" } else { "CPU + Neural Engine" };
+        println!("Loaded Core ML DiT ({devices}) in {:.2} s", started.elapsed().as_secs_f64());
+        Some(backend)
+    } else {
+        None
     };
 
     // 6. Initialize latent noise [64, H_lat, W_lat]
-    let lat_h = args.resolution / 16;
-    let lat_w = args.resolution / 16;
-    let mut latent = vec![0.0f32; DIT_IN_CH * lat_h * lat_w];
+    let lat_h = lat_side;
+    let lat_w = lat_side;
+    let mut latent = vec![0.0f32; lat_len];
     if let Some(lat_path) = &args.init_latent {
         let bytes = std::fs::read(lat_path)?;
-        let f: &[f32] = bytemuck::cast_slice(&bytes);
-        anyhow::ensure!(
-            f.len() == latent.len(),
-            "init_latent size {} != expected {}",
-            f.len(),
-            latent.len()
+        let expected = lat_len * size_of::<f32>();
+        ensure!(
+            bytes.len() == expected,
+            "init_latent has {} bytes, expected {expected}",
+            bytes.len()
         );
-        latent.copy_from_slice(f);
+        for (value, bytes) in latent.iter_mut().zip(bytes.as_chunks::<4>().0) {
+            *value = f32::from_le_bytes(*bytes);
+        }
     } else {
         let mut rng = Rng::from_seed(args.seed);
         rng.fill_randn(&mut latent);
@@ -259,19 +300,24 @@ fn main() -> Result<()> {
         scfg.cfg_skip_below
     );
 
-    let stats = dit.sample(
-        &mut latent,
-        &cond_ctx,
-        cond_ids.len(),
-        &uncond_ctx,
-        uncond_ids.len(),
-        &scfg,
-        |step, total, ms| {
-            if step == 1 || step % 5 == 0 || step == total {
-                println!("  Step {:2}/{} ({:.0} ms)", step, total, ms);
-            }
-        },
-    );
+    let report_progress = |step, total, ms| {
+        if step == 1 || step % 5 == 0 || step == total {
+            println!("  Step {:2}/{} ({:.0} ms)", step, total, ms);
+        }
+    };
+    let sample_cpu = |latent: &mut [f32]| {
+        dit.sample(latent, &cond_ctx, cond_ids.len(), &uncond_ctx, uncond_ids.len(),
+                   &scfg, report_progress)
+    };
+    #[cfg(haidass_coreml)]
+    let stats = if let Some(backend) = &mut coreml {
+        dit.sample_coreml(&mut latent, &cond_ctx, cond_ids.len(), &uncond_ctx, uncond_ids.len(),
+                          &scfg, backend, report_progress)?
+    } else {
+        sample_cpu(&mut latent)
+    };
+    #[cfg(not(haidass_coreml))]
+    let stats = sample_cpu(&mut latent);
     println!(
         "DiT done: prefill={:.1} ms | denoise={:.2} s | evals={} | cached={} | cfg_skipped={} | avg={:.0} ms/eval",
         stats.prefill_ms,
@@ -311,26 +357,4 @@ fn main() -> Result<()> {
 
     drop(writing_file_holder);
     Ok(())
-}
-
-fn cfg_avxvnni() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        std::arch::is_x86_feature_detected!("avxvnni")
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        false
-    }
-}
-
-fn cfg_avx2() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        std::arch::is_x86_feature_detected!("avx2")
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        false
-    }
 }

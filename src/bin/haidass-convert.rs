@@ -1,5 +1,5 @@
 //! Convert Hugging Face `DALabCommunity/Haidass-Image-Instruct` + `Qwen/Qwen3-0.6B` safetensors
-//! into packed, quantized, 64-byte aligned `.himg` files for ultra-fast AVX-VNNI CPU inference.
+//! into packed, quantized, 64-byte aligned `.himg` files for CPU inference.
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, ValueEnum};

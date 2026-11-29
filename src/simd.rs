@@ -1,4 +1,4 @@
-//! High-performance x86-64 AVX-VNNI / AVX2 quantized & F32 compute kernels.
+//! Quantized and F32 compute kernels with Apple Silicon, x86-64 and scalar backends.
 //!
 //! Core GEMM computes `C[M, N] = A[M, K] @ B[N, K]^T` (+ optional bias)
 //! where activations `A` are dynamically quantized per 128-element K-group to `u8` (shifted by +128)
@@ -9,6 +9,9 @@ use crate::format::{
     Q8K128_BLOCK_BYTES,
 };
 use rayon::prelude::*;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod apple;
 
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
@@ -199,14 +202,25 @@ pub struct ActQuantBuf {
 
 impl ActQuantBuf {
     pub fn quantize(&mut self, a: &[f32], m: usize, k: usize) {
-        assert_eq!(a.len(), m * k);
-        let k_pad = align_up(k, GROUP_SIZE);
-        let k_groups = k_pad / GROUP_SIZE;
+        self.quantize_impl(a, m, k, true);
+    }
+
+    fn quantize_impl(&mut self, a: &[f32], m: usize, k: usize, parallel: bool) {
+        assert_eq!(m.checked_mul(k), Some(a.len()));
+        let k_groups = k.div_ceil(GROUP_SIZE);
+        let k_pad = k_groups
+            .checked_mul(GROUP_SIZE)
+            .expect("packed activation width");
         self.m = m;
         self.k_pad = k_pad;
         self.k_groups = k_groups;
-        self.q_u8.resize(m * k_pad, 128u8);
+        self.q_u8
+            .resize(m.checked_mul(k_pad).expect("packed activation size"), 128u8);
         self.scales.resize(m * k_groups, 0.0);
+
+        if k_groups == 0 {
+            return;
+        }
 
         let quant_row = |row_idx: usize, qrow: &mut [u8], srow: &mut [f32]| {
             let src = &a[row_idx * k..(row_idx + 1) * k];
@@ -222,7 +236,7 @@ impl ActQuantBuf {
             quantize_row_scalar(src, qrow, srow, k, k_groups);
         };
 
-        if m >= 32 {
+        if parallel && m >= 32 {
             self.q_u8
                 .par_chunks_mut(k_pad)
                 .zip(self.scales.par_chunks_mut(k_groups))
@@ -384,23 +398,8 @@ pub fn matmul_quant(
     bias: Option<&[f32]>,
     out: &mut [f32],
 ) {
-    let m = act.m;
-    let n = w.n;
-    assert_eq!(out.len(), m * n);
-    let n_pad = align_up(n, NR_TILE);
-    let n_tiles = n_pad / NR_TILE;
-    let k_groups = act.k_groups;
-    assert_eq!(k_groups, align_up(w.k, GROUP_SIZE) / GROUP_SIZE);
-
-    match w.dtype {
-        TensorDType::Q8K128 => {
-            matmul_q8k128_parallel(act, w.data, n, n_tiles, k_groups, bias, out);
-        }
-        TensorDType::Q4K128 => {
-            matmul_q4k128_parallel(act, w.data, n, n_tiles, k_groups, bias, out);
-        }
-        other => panic!("matmul_quant does not support {:?}", other),
-    }
+    assert_eq!(act.k_groups, w.k.div_ceil(GROUP_SIZE));
+    matmul_packed(act, w, bias, out, true);
 }
 
 /// Convenience: quantize `a` and run quantized matmul, or run F32 matmul if weight is F32.
@@ -421,180 +420,213 @@ pub fn linear(
     }
 }
 
-/// Parallel tiled Q8K128 GEMM.
-fn matmul_q8k128_parallel(
-    act: &ActQuantBuf,
-    w_data: &[u8],
-    n: usize,
-    n_tiles: usize,
+#[derive(Clone, Copy)]
+enum PackedKernel {
+    Q8Scalar,
+    Q4Scalar,
+    #[cfg(target_arch = "x86_64")]
+    Q8Vnni,
+    #[cfg(target_arch = "x86_64")]
+    Q8Avx2,
+    #[cfg(target_arch = "x86_64")]
+    Q4Vnni,
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    Apple(apple::DotProduct, bool),
+}
+
+impl PackedKernel {
+    fn select(q4: bool, parallel: bool) -> Self {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            if std::arch::is_x86_feature_detected!("avxvnni") {
+                return if q4 { Self::Q4Vnni } else { Self::Q8Vnni };
+            }
+            if !q4 && parallel {
+                return Self::Q8Avx2;
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = parallel;
+
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if let Some(dot) = apple::DotProduct::detect() {
+            return Self::Apple(dot, q4);
+        }
+
+        if q4 { Self::Q4Scalar } else { Self::Q8Scalar }
+    }
+}
+
+/// Reports the selected packed GEMM backend for both model formats.
+pub fn quantized_backend() -> &'static str {
+    match PackedKernel::select(false, true) {
+        PackedKernel::Q8Scalar | PackedKernel::Q4Scalar => "scalar",
+        #[cfg(target_arch = "x86_64")]
+        PackedKernel::Q8Vnni | PackedKernel::Q4Vnni => "AVX-VNNI",
+        #[cfg(target_arch = "x86_64")]
+        PackedKernel::Q8Avx2 => "AVX2 (Q8), scalar (Q4)",
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        PackedKernel::Apple(dot, _) => dot.name(),
+    }
+}
+
+struct PackedTile {
+    a: *const u8,
+    scales: *const f32,
+    weights: *const u8,
+    out: *mut f32,
+    bias: Option<*const f32>,
+    rows: usize,
+    k_pad: usize,
     k_groups: usize,
+    n_stride: usize,
+    n_valid: usize,
+}
+
+impl PackedTile {
+    /// The source buffers must cover the entire packed tile. Only the valid
+    /// rectangle may be written, and it must be exclusive to this task.
+    unsafe fn run(&self, kernel: PackedKernel, attention: bool) {
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = attention;
+        let Self {
+            a,
+            scales,
+            weights,
+            out,
+            bias,
+            rows,
+            k_pad,
+            k_groups,
+            n_stride,
+            n_valid,
+        } = *self;
+        unsafe {
+            match kernel {
+                #[cfg(target_arch = "x86_64")]
+                PackedKernel::Q8Vnni if rows == 6 && attention && k_groups == 1 => {
+                    microkernel_q8_6x16_vnni_1g(a, scales, weights, out, n_stride, n_valid);
+                }
+                #[cfg(target_arch = "x86_64")]
+                PackedKernel::Q8Vnni if rows == 6 => microkernel_q8_6x16_vnni(
+                    a, scales, weights, out, bias, k_pad, k_groups, n_stride, n_valid,
+                ),
+                #[cfg(target_arch = "x86_64")]
+                PackedKernel::Q8Vnni => microkernel_q8_remx16_vnni(
+                    a, scales, weights, out, bias, rows, k_pad, k_groups, n_stride, n_valid,
+                ),
+                #[cfg(target_arch = "x86_64")]
+                PackedKernel::Q8Avx2 if rows == 6 => microkernel_q8_6x16_avx2(
+                    a, scales, weights, out, bias, k_pad, k_groups, n_stride, n_valid,
+                ),
+                #[cfg(target_arch = "x86_64")]
+                PackedKernel::Q4Vnni if rows == 6 => microkernel_q4_6x16_vnni(
+                    a, scales, weights, out, bias, k_pad, k_groups, n_stride, n_valid,
+                ),
+                #[cfg(target_arch = "x86_64")]
+                PackedKernel::Q4Vnni => microkernel_q4_remx16_vnni(
+                    a, scales, weights, out, bias, rows, k_pad, k_groups, n_stride, n_valid,
+                ),
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                PackedKernel::Apple(dot, q4) => dot.run(self, q4),
+                PackedKernel::Q4Scalar => microkernel_q4_scalar(
+                    a, scales, weights, out, bias, rows, k_pad, k_groups, n_stride, n_valid,
+                ),
+                _ => microkernel_q8_scalar(
+                    a, scales, weights, out, bias, rows, k_pad, k_groups, n_stride, n_valid,
+                ),
+            }
+        }
+    }
+}
+
+fn matmul_packed(
+    act: &ActQuantBuf,
+    w: QuantMatrixView<'_>,
     bias: Option<&[f32]>,
     out: &mut [f32],
+    parallel: bool,
 ) {
-    let m = act.m;
-    let k_pad = act.k_pad;
-    let tile_stride = k_groups * Q8K128_BLOCK_BYTES;
+    let (m, n, k_pad, k_groups) = (act.m, w.n, act.k_pad, act.k_groups);
+    let block_bytes = match w.dtype {
+        TensorDType::Q8K128 => Q8K128_BLOCK_BYTES,
+        TensorDType::Q4K128 => Q4K128_BLOCK_BYTES,
+        other => panic!("packed GEMM does not support {other:?}"),
+    };
+    assert_eq!(m.checked_mul(n), Some(out.len()));
+    assert!(bias.is_none_or(|b| b.len() >= n));
+    if m == 0 || n == 0 {
+        return;
+    }
+    assert_eq!(k_groups.checked_mul(GROUP_SIZE), Some(k_pad));
+    assert!(
+        m.checked_mul(k_pad)
+            .is_some_and(|len| len <= act.q_u8.len())
+    );
+    assert!(
+        m.checked_mul(k_groups)
+            .is_some_and(|len| len <= act.scales.len())
+    );
 
-    #[cfg(target_arch = "x86_64")]
-    let use_vnni = std::arch::is_x86_feature_detected!("avxvnni");
-    #[cfg(not(target_arch = "x86_64"))]
-    let use_vnni = false;
+    let n_tiles = n.div_ceil(NR_TILE);
+    let tile_stride = k_groups.checked_mul(block_bytes).expect("packed tile size");
+    assert!(
+        n_tiles
+            .checked_mul(tile_stride)
+            .is_some_and(|len| len <= w.data.len())
+    );
 
-    #[cfg(target_arch = "x86_64")]
-    let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
-    #[cfg(not(target_arch = "x86_64"))]
-    let use_avx2 = false;
+    // Each task owns disjoint rows and output channels. Pass pointers to Rayon
+    // with exposed provenance while the backing slices remain live.
+    let out_ptr = out.as_mut_ptr().expose_provenance();
+    let a_ptr = act.q_u8.as_ptr().expose_provenance();
+    let s_ptr = act.scales.as_ptr().expose_provenance();
+    let w_ptr = w.data.as_ptr().expose_provenance();
+    let b_ptr = bias.map(|b| b.as_ptr().expose_provenance());
 
-    // Choose MC block size (multiple of 6) so work distributes finely across P-cores & E-cores
-    let mc = if m >= 1024 {
+    let kernel = PackedKernel::select(w.dtype == TensorDType::Q4K128, parallel);
+    let mc = if !parallel {
+        m
+    } else if m >= 1024 {
         258
     } else if m >= 256 {
         126
     } else {
-        m.max(1)
+        m
     };
-    let m_blocks = (m + mc - 1) / mc;
-    let total_tasks = m_blocks * n_tiles;
-
-    let out_ptr = out.as_mut_ptr() as usize;
-    let a_ptr = act.q_u8.as_ptr() as usize;
-    let s_ptr = act.scales.as_ptr() as usize;
-    let w_ptr = w_data.as_ptr() as usize;
-    let b_ptr = bias.map(|b| b.as_ptr() as usize).unwrap_or(0);
-
-    let run_task = |task_id: usize| {
-        let mb = task_id / n_tiles;
-        let nt = task_id % n_tiles;
-        let m0 = mb * mc;
-        let m1 = (m0 + mc).min(m);
+    let total_tasks = m.div_ceil(mc) * n_tiles;
+    let run_task = |task: usize| {
+        let m0 = (task / n_tiles) * mc;
+        let m1 = m0.saturating_add(mc).min(m);
+        let nt = task % n_tiles;
         let n0 = nt * NR_TILE;
         let n_valid = (n - n0).min(NR_TILE);
-        let w_tile = unsafe { (w_ptr as *const u8).add(nt * tile_stride) };
-        let a_base = a_ptr as *const u8;
-        let s_base = s_ptr as *const f32;
-        let o_base = out_ptr as *mut f32;
-        let bias_ptr = if b_ptr != 0 {
-            unsafe { Some((b_ptr as *const f32).add(n0)) }
-        } else {
-            None
-        };
-
-        let mut mr_cur = m0;
-        while mr_cur + 6 <= m1 {
-            #[cfg(target_arch = "x86_64")]
-            unsafe {
-                if use_vnni {
-                    microkernel_q8_6x16_vnni(
-                        a_base.add(mr_cur * k_pad),
-                        s_base.add(mr_cur * k_groups),
-                        w_tile,
-                        o_base.add(mr_cur * n + n0),
-                        bias_ptr,
-                        k_pad,
-                        k_groups,
-                        n,
-                        n_valid,
-                    );
-                } else if use_avx2 {
-                    microkernel_q8_6x16_avx2(
-                        a_base.add(mr_cur * k_pad),
-                        s_base.add(mr_cur * k_groups),
-                        w_tile,
-                        o_base.add(mr_cur * n + n0),
-                        bias_ptr,
-                        k_pad,
-                        k_groups,
-                        n,
-                        n_valid,
-                    );
-                } else {
-                    microkernel_q8_scalar(
-                        a_base.add(mr_cur * k_pad),
-                        s_base.add(mr_cur * k_groups),
-                        w_tile,
-                        o_base.add(mr_cur * n + n0),
-                        bias_ptr,
-                        6,
-                        k_pad,
-                        k_groups,
-                        n,
-                        n_valid,
-                    );
-                }
-            }
-            #[cfg(not(target_arch = "x86_64"))]
-            unsafe {
-                microkernel_q8_scalar(
-                    a_base.add(mr_cur * k_pad),
-                    s_base.add(mr_cur * k_groups),
-                    w_tile,
-                    o_base.add(mr_cur * n + n0),
-                    bias_ptr,
-                    6,
+        unsafe {
+            let w_tile = std::ptr::with_exposed_provenance::<u8>(w_ptr).add(nt * tile_stride);
+            let bias = b_ptr.map(|p| std::ptr::with_exposed_provenance::<f32>(p).add(n0));
+            for row in (m0..m1).step_by(6) {
+                PackedTile {
+                    a: std::ptr::with_exposed_provenance::<u8>(a_ptr).add(row * k_pad),
+                    scales: std::ptr::with_exposed_provenance::<f32>(s_ptr).add(row * k_groups),
+                    weights: w_tile,
+                    out: std::ptr::with_exposed_provenance_mut::<f32>(out_ptr).add(row * n + n0),
+                    bias,
+                    rows: (m1 - row).min(6),
                     k_pad,
                     k_groups,
-                    n,
+                    n_stride: n,
                     n_valid,
-                );
-            }
-            mr_cur += 6;
-        }
-        let rem = m1 - mr_cur;
-        if rem > 0 {
-            #[cfg(target_arch = "x86_64")]
-            unsafe {
-                if use_vnni {
-                    microkernel_q8_remx16_vnni(
-                        a_base.add(mr_cur * k_pad),
-                        s_base.add(mr_cur * k_groups),
-                        w_tile,
-                        o_base.add(mr_cur * n + n0),
-                        bias_ptr,
-                        rem,
-                        k_pad,
-                        k_groups,
-                        n,
-                        n_valid,
-                    );
-                } else {
-                    microkernel_q8_scalar(
-                        a_base.add(mr_cur * k_pad),
-                        s_base.add(mr_cur * k_groups),
-                        w_tile,
-                        o_base.add(mr_cur * n + n0),
-                        bias_ptr,
-                        rem,
-                        k_pad,
-                        k_groups,
-                        n,
-                        n_valid,
-                    );
                 }
-            }
-            #[cfg(not(target_arch = "x86_64"))]
-            unsafe {
-                microkernel_q8_scalar(
-                    a_base.add(mr_cur * k_pad),
-                    s_base.add(mr_cur * k_groups),
-                    w_tile,
-                    o_base.add(mr_cur * n + n0),
-                    bias_ptr,
-                    rem,
-                    k_pad,
-                    k_groups,
-                    n,
-                    n_valid,
-                );
+                .run(kernel, !parallel);
             }
         }
     };
 
-    if total_tasks >= 8 && m * n * k_groups >= 65536 {
+    if parallel && total_tasks >= 8 && out.len().saturating_mul(k_groups) >= 65536 {
         (0..total_tasks).into_par_iter().for_each(run_task);
     } else {
-        for t in 0..total_tasks {
-            run_task(t);
-        }
+        (0..total_tasks).for_each(run_task);
     }
 }
 
@@ -652,27 +684,27 @@ unsafe fn microkernel_q8_6x16_vnni(
                 let b1 = _mm256_loadu_si256(bp.add(32) as *const __m256i);
                 bp = bp.add(64);
 
-                let av0 = _mm256_set1_epi32(*a0.add(k4));
+                let av0 = _mm256_set1_epi32(a0.add(k4).read_unaligned());
                 c00 = _mm256_dpbusd_avx_epi32(c00, av0, b0);
                 c01 = _mm256_dpbusd_avx_epi32(c01, av0, b1);
 
-                let av1 = _mm256_set1_epi32(*a1.add(k4));
+                let av1 = _mm256_set1_epi32(a1.add(k4).read_unaligned());
                 c10 = _mm256_dpbusd_avx_epi32(c10, av1, b0);
                 c11 = _mm256_dpbusd_avx_epi32(c11, av1, b1);
 
-                let av2 = _mm256_set1_epi32(*a2.add(k4));
+                let av2 = _mm256_set1_epi32(a2.add(k4).read_unaligned());
                 c20 = _mm256_dpbusd_avx_epi32(c20, av2, b0);
                 c21 = _mm256_dpbusd_avx_epi32(c21, av2, b1);
 
-                let av3 = _mm256_set1_epi32(*a3.add(k4));
+                let av3 = _mm256_set1_epi32(a3.add(k4).read_unaligned());
                 c30 = _mm256_dpbusd_avx_epi32(c30, av3, b0);
                 c31 = _mm256_dpbusd_avx_epi32(c31, av3, b1);
 
-                let av4 = _mm256_set1_epi32(*a4.add(k4));
+                let av4 = _mm256_set1_epi32(a4.add(k4).read_unaligned());
                 c40 = _mm256_dpbusd_avx_epi32(c40, av4, b0);
                 c41 = _mm256_dpbusd_avx_epi32(c41, av4, b1);
 
-                let av5 = _mm256_set1_epi32(*a5.add(k4));
+                let av5 = _mm256_set1_epi32(a5.add(k4).read_unaligned());
                 c50 = _mm256_dpbusd_avx_epi32(c50, av5, b0);
                 c51 = _mm256_dpbusd_avx_epi32(c51, av5, b1);
             }
@@ -747,27 +779,27 @@ unsafe fn microkernel_q8_6x16_vnni_1g(
             let b1 = _mm256_loadu_si256(bp.add(32) as *const __m256i);
             bp = bp.add(64);
 
-            let av0 = _mm256_set1_epi32(*a0.add(k4));
+            let av0 = _mm256_set1_epi32(a0.add(k4).read_unaligned());
             c00 = _mm256_dpbusd_avx_epi32(c00, av0, b0);
             c01 = _mm256_dpbusd_avx_epi32(c01, av0, b1);
 
-            let av1 = _mm256_set1_epi32(*a1.add(k4));
+            let av1 = _mm256_set1_epi32(a1.add(k4).read_unaligned());
             c10 = _mm256_dpbusd_avx_epi32(c10, av1, b0);
             c11 = _mm256_dpbusd_avx_epi32(c11, av1, b1);
 
-            let av2 = _mm256_set1_epi32(*a2.add(k4));
+            let av2 = _mm256_set1_epi32(a2.add(k4).read_unaligned());
             c20 = _mm256_dpbusd_avx_epi32(c20, av2, b0);
             c21 = _mm256_dpbusd_avx_epi32(c21, av2, b1);
 
-            let av3 = _mm256_set1_epi32(*a3.add(k4));
+            let av3 = _mm256_set1_epi32(a3.add(k4).read_unaligned());
             c30 = _mm256_dpbusd_avx_epi32(c30, av3, b0);
             c31 = _mm256_dpbusd_avx_epi32(c31, av3, b1);
 
-            let av4 = _mm256_set1_epi32(*a4.add(k4));
+            let av4 = _mm256_set1_epi32(a4.add(k4).read_unaligned());
             c40 = _mm256_dpbusd_avx_epi32(c40, av4, b0);
             c41 = _mm256_dpbusd_avx_epi32(c41, av4, b1);
 
-            let av5 = _mm256_set1_epi32(*a5.add(k4));
+            let av5 = _mm256_set1_epi32(a5.add(k4).read_unaligned());
             c50 = _mm256_dpbusd_avx_epi32(c50, av5, b0);
             c51 = _mm256_dpbusd_avx_epi32(c51, av5, b1);
         }
@@ -840,7 +872,7 @@ unsafe fn microkernel_q8_remx16_vnni(
                     let b0 = _mm256_loadu_si256(bp as *const __m256i);
                     let b1 = _mm256_loadu_si256(bp.add(32) as *const __m256i);
                     bp = bp.add(64);
-                    let av = _mm256_set1_epi32(*ar.add(k4));
+                    let av = _mm256_set1_epi32(ar.add(k4).read_unaligned());
                     c0 = _mm256_dpbusd_avx_epi32(c0, av, b0);
                     c1 = _mm256_dpbusd_avx_epi32(c1, av, b1);
                 }
@@ -903,7 +935,8 @@ unsafe fn microkernel_q8_6x16_avx2(
                     let b0 = _mm256_loadu_si256(bp as *const __m256i);
                     let b1 = _mm256_loadu_si256(bp.add(32) as *const __m256i);
                     bp = bp.add(64);
-                    let av_s = _mm256_sub_epi8(_mm256_set1_epi32(*ar.add(k4)), v128);
+                    let av_s =
+                        _mm256_sub_epi8(_mm256_set1_epi32(ar.add(k4).read_unaligned()), v128);
                     let av_abs = _mm256_abs_epi8(av_s);
                     let b0_s = _mm256_sign_epi8(b0, av_s);
                     let b1_s = _mm256_sign_epi8(b1, av_s);
@@ -962,170 +995,12 @@ unsafe fn microkernel_q8_scalar(
                             sum += av * bv;
                         }
                     }
-                    facc[r][c] += (sum - *wb.add(c)) as f32 * (sa * *ws.add(c));
+                    facc[r][c] += sum.wrapping_sub(wb.add(c).read_unaligned()) as f32
+                        * (sa * ws.add(c).read_unaligned());
                 }
             }
         }
         store_tile_f32(&facc, rows, o_ptr, bias_ptr, n_stride, n_valid);
-    }
-}
-
-/// Parallel tiled Q4K128 GEMM (4-bit weights + 8-bit dynamic activations via AVX-VNNI).
-fn matmul_q4k128_parallel(
-    act: &ActQuantBuf,
-    w_data: &[u8],
-    n: usize,
-    n_tiles: usize,
-    k_groups: usize,
-    bias: Option<&[f32]>,
-    out: &mut [f32],
-) {
-    let m = act.m;
-    let k_pad = act.k_pad;
-    let tile_stride = k_groups * Q4K128_BLOCK_BYTES;
-
-    #[cfg(target_arch = "x86_64")]
-    let use_vnni = std::arch::is_x86_feature_detected!("avxvnni");
-    #[cfg(not(target_arch = "x86_64"))]
-    let use_vnni = false;
-
-    let mc = if m >= 1024 {
-        258
-    } else if m >= 256 {
-        126
-    } else {
-        m.max(1)
-    };
-    let m_blocks = (m + mc - 1) / mc;
-    let total_tasks = m_blocks * n_tiles;
-
-    let out_ptr = out.as_mut_ptr() as usize;
-    let a_ptr = act.q_u8.as_ptr() as usize;
-    let s_ptr = act.scales.as_ptr() as usize;
-    let w_ptr = w_data.as_ptr() as usize;
-    let b_ptr = bias.map(|b| b.as_ptr() as usize).unwrap_or(0);
-
-    let run_task = |task_id: usize| {
-        let mb = task_id / n_tiles;
-        let nt = task_id % n_tiles;
-        let m0 = mb * mc;
-        let m1 = (m0 + mc).min(m);
-        let n0 = nt * NR_TILE;
-        let n_valid = (n - n0).min(NR_TILE);
-        let w_tile = unsafe { (w_ptr as *const u8).add(nt * tile_stride) };
-        let a_base = a_ptr as *const u8;
-        let s_base = s_ptr as *const f32;
-        let o_base = out_ptr as *mut f32;
-        let bias_ptr = if b_ptr != 0 {
-            unsafe { Some((b_ptr as *const f32).add(n0)) }
-        } else {
-            None
-        };
-
-        let mut mr_cur = m0;
-        while mr_cur + 6 <= m1 {
-            #[cfg(target_arch = "x86_64")]
-            unsafe {
-                if use_vnni {
-                    microkernel_q4_6x16_vnni(
-                        a_base.add(mr_cur * k_pad),
-                        s_base.add(mr_cur * k_groups),
-                        w_tile,
-                        o_base.add(mr_cur * n + n0),
-                        bias_ptr,
-                        k_pad,
-                        k_groups,
-                        n,
-                        n_valid,
-                    );
-                } else {
-                    microkernel_q4_scalar(
-                        a_base.add(mr_cur * k_pad),
-                        s_base.add(mr_cur * k_groups),
-                        w_tile,
-                        o_base.add(mr_cur * n + n0),
-                        bias_ptr,
-                        6,
-                        k_pad,
-                        k_groups,
-                        n,
-                        n_valid,
-                    );
-                }
-            }
-            #[cfg(not(target_arch = "x86_64"))]
-            unsafe {
-                microkernel_q4_scalar(
-                    a_base.add(mr_cur * k_pad),
-                    s_base.add(mr_cur * k_groups),
-                    w_tile,
-                    o_base.add(mr_cur * n + n0),
-                    bias_ptr,
-                    6,
-                    k_pad,
-                    k_groups,
-                    n,
-                    n_valid,
-                );
-            }
-            mr_cur += 6;
-        }
-        let rem = m1 - mr_cur;
-        if rem > 0 {
-            #[cfg(target_arch = "x86_64")]
-            unsafe {
-                if use_vnni {
-                    microkernel_q4_remx16_vnni(
-                        a_base.add(mr_cur * k_pad),
-                        s_base.add(mr_cur * k_groups),
-                        w_tile,
-                        o_base.add(mr_cur * n + n0),
-                        bias_ptr,
-                        rem,
-                        k_pad,
-                        k_groups,
-                        n,
-                        n_valid,
-                    );
-                } else {
-                    microkernel_q4_scalar(
-                        a_base.add(mr_cur * k_pad),
-                        s_base.add(mr_cur * k_groups),
-                        w_tile,
-                        o_base.add(mr_cur * n + n0),
-                        bias_ptr,
-                        rem,
-                        k_pad,
-                        k_groups,
-                        n,
-                        n_valid,
-                    );
-                }
-            }
-            #[cfg(not(target_arch = "x86_64"))]
-            unsafe {
-                microkernel_q4_scalar(
-                    a_base.add(mr_cur * k_pad),
-                    s_base.add(mr_cur * k_groups),
-                    w_tile,
-                    o_base.add(mr_cur * n + n0),
-                    bias_ptr,
-                    rem,
-                    k_pad,
-                    k_groups,
-                    n,
-                    n_valid,
-                );
-            }
-        }
-    };
-
-    if total_tasks >= 8 && m * n * k_groups >= 65536 {
-        (0..total_tasks).into_par_iter().for_each(run_task);
-    } else {
-        for t in 0..total_tasks {
-            run_task(t);
-        }
     }
 }
 
@@ -1190,27 +1065,27 @@ unsafe fn microkernel_q4_6x16_vnni(
                 let b1_lo = _mm256_sub_epi8(_mm256_and_si256(pk1, mask_0f), v8);
                 let k_lo = 2 * p;
 
-                let av0 = _mm256_set1_epi32(*a0.add(k_lo));
+                let av0 = _mm256_set1_epi32(a0.add(k_lo).read_unaligned());
                 c00 = _mm256_dpbusd_avx_epi32(c00, av0, b0_lo);
                 c01 = _mm256_dpbusd_avx_epi32(c01, av0, b1_lo);
 
-                let av1 = _mm256_set1_epi32(*a1.add(k_lo));
+                let av1 = _mm256_set1_epi32(a1.add(k_lo).read_unaligned());
                 c10 = _mm256_dpbusd_avx_epi32(c10, av1, b0_lo);
                 c11 = _mm256_dpbusd_avx_epi32(c11, av1, b1_lo);
 
-                let av2 = _mm256_set1_epi32(*a2.add(k_lo));
+                let av2 = _mm256_set1_epi32(a2.add(k_lo).read_unaligned());
                 c20 = _mm256_dpbusd_avx_epi32(c20, av2, b0_lo);
                 c21 = _mm256_dpbusd_avx_epi32(c21, av2, b1_lo);
 
-                let av3 = _mm256_set1_epi32(*a3.add(k_lo));
+                let av3 = _mm256_set1_epi32(a3.add(k_lo).read_unaligned());
                 c30 = _mm256_dpbusd_avx_epi32(c30, av3, b0_lo);
                 c31 = _mm256_dpbusd_avx_epi32(c31, av3, b1_lo);
 
-                let av4 = _mm256_set1_epi32(*a4.add(k_lo));
+                let av4 = _mm256_set1_epi32(a4.add(k_lo).read_unaligned());
                 c40 = _mm256_dpbusd_avx_epi32(c40, av4, b0_lo);
                 c41 = _mm256_dpbusd_avx_epi32(c41, av4, b1_lo);
 
-                let av5 = _mm256_set1_epi32(*a5.add(k_lo));
+                let av5 = _mm256_set1_epi32(a5.add(k_lo).read_unaligned());
                 c50 = _mm256_dpbusd_avx_epi32(c50, av5, b0_lo);
                 c51 = _mm256_dpbusd_avx_epi32(c51, av5, b1_lo);
 
@@ -1221,27 +1096,27 @@ unsafe fn microkernel_q4_6x16_vnni(
                     _mm256_sub_epi8(_mm256_and_si256(_mm256_srli_epi16(pk1, 4), mask_0f), v8);
                 let k_hi = 2 * p + 1;
 
-                let av0 = _mm256_set1_epi32(*a0.add(k_hi));
+                let av0 = _mm256_set1_epi32(a0.add(k_hi).read_unaligned());
                 c00 = _mm256_dpbusd_avx_epi32(c00, av0, b0_hi);
                 c01 = _mm256_dpbusd_avx_epi32(c01, av0, b1_hi);
 
-                let av1 = _mm256_set1_epi32(*a1.add(k_hi));
+                let av1 = _mm256_set1_epi32(a1.add(k_hi).read_unaligned());
                 c10 = _mm256_dpbusd_avx_epi32(c10, av1, b0_hi);
                 c11 = _mm256_dpbusd_avx_epi32(c11, av1, b1_hi);
 
-                let av2 = _mm256_set1_epi32(*a2.add(k_hi));
+                let av2 = _mm256_set1_epi32(a2.add(k_hi).read_unaligned());
                 c20 = _mm256_dpbusd_avx_epi32(c20, av2, b0_hi);
                 c21 = _mm256_dpbusd_avx_epi32(c21, av2, b1_hi);
 
-                let av3 = _mm256_set1_epi32(*a3.add(k_hi));
+                let av3 = _mm256_set1_epi32(a3.add(k_hi).read_unaligned());
                 c30 = _mm256_dpbusd_avx_epi32(c30, av3, b0_hi);
                 c31 = _mm256_dpbusd_avx_epi32(c31, av3, b1_hi);
 
-                let av4 = _mm256_set1_epi32(*a4.add(k_hi));
+                let av4 = _mm256_set1_epi32(a4.add(k_hi).read_unaligned());
                 c40 = _mm256_dpbusd_avx_epi32(c40, av4, b0_hi);
                 c41 = _mm256_dpbusd_avx_epi32(c41, av4, b1_hi);
 
-                let av5 = _mm256_set1_epi32(*a5.add(k_hi));
+                let av5 = _mm256_set1_epi32(a5.add(k_hi).read_unaligned());
                 c50 = _mm256_dpbusd_avx_epi32(c50, av5, b0_hi);
                 c51 = _mm256_dpbusd_avx_epi32(c51, av5, b1_hi);
             }
@@ -1311,7 +1186,7 @@ unsafe fn microkernel_q4_remx16_vnni(
                     bp = bp.add(64);
                     let b0_lo = _mm256_sub_epi8(_mm256_and_si256(pk0, mask_0f), v8);
                     let b1_lo = _mm256_sub_epi8(_mm256_and_si256(pk1, mask_0f), v8);
-                    let av_lo = _mm256_set1_epi32(*ar.add(2 * p));
+                    let av_lo = _mm256_set1_epi32(ar.add(2 * p).read_unaligned());
                     c0 = _mm256_dpbusd_avx_epi32(c0, av_lo, b0_lo);
                     c1 = _mm256_dpbusd_avx_epi32(c1, av_lo, b1_lo);
 
@@ -1319,7 +1194,7 @@ unsafe fn microkernel_q4_remx16_vnni(
                         _mm256_sub_epi8(_mm256_and_si256(_mm256_srli_epi16(pk0, 4), mask_0f), v8);
                     let b1_hi =
                         _mm256_sub_epi8(_mm256_and_si256(_mm256_srli_epi16(pk1, 4), mask_0f), v8);
-                    let av_hi = _mm256_set1_epi32(*ar.add(2 * p + 1));
+                    let av_hi = _mm256_set1_epi32(ar.add(2 * p + 1).read_unaligned());
                     c0 = _mm256_dpbusd_avx_epi32(c0, av_hi, b0_hi);
                     c1 = _mm256_dpbusd_avx_epi32(c1, av_hi, b1_hi);
                 }
@@ -1381,7 +1256,8 @@ unsafe fn microkernel_q4_scalar(
                             sum += a_lo * q_lo + a_hi * q_hi;
                         }
                     }
-                    facc[r][c] += (sum - *wb.add(c)) as f32 * (sa * *ws.add(c));
+                    facc[r][c] += sum.wrapping_sub(wb.add(c).read_unaligned()) as f32
+                        * (sa * ws.add(c).read_unaligned());
                 }
             }
         }
@@ -1435,9 +1311,28 @@ pub fn matmul_f32(
     bias: Option<&[f32]>,
     out: &mut [f32],
 ) {
-    assert_eq!(a.len(), m * k);
-    assert_eq!(b.len(), n * k);
-    assert_eq!(out.len(), m * n);
+    assert_eq!(m.checked_mul(k), Some(a.len()));
+    assert_eq!(n.checked_mul(k), Some(b.len()));
+    assert_eq!(m.checked_mul(n), Some(out.len()));
+    assert!(bias.is_none_or(|b| b.len() >= n));
+    if m == 0 || n == 0 {
+        return;
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if out.len().saturating_mul(k) >= 32768
+        // SAFETY: the shape checks above validated the complete matrices.
+        && unsafe { apple::try_matmul_f32(a, m, k, b, n, out) }
+    {
+        if let Some(bias) = bias {
+            for row in out.chunks_exact_mut(n) {
+                for (value, bias) in row.iter_mut().zip(bias) {
+                    *value += bias;
+                }
+            }
+        }
+        return;
+    }
 
     let compute_row = |r: usize, orow: &mut [f32]| {
         let arow = &a[r * k..(r + 1) * k];
@@ -1451,7 +1346,7 @@ pub fn matmul_f32(
         }
     };
 
-    if m >= 16 && m * n * k >= 32768 {
+    if m >= 16 && out.len().saturating_mul(k) >= 32768 {
         out.par_chunks_mut(n)
             .enumerate()
             .for_each(|(r, orow)| compute_row(r, orow));
@@ -1464,7 +1359,7 @@ pub fn matmul_f32(
 
 #[inline]
 pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
-    debug_assert_eq!(a.len(), b.len());
+    assert_eq!(a.len(), b.len());
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx2")
@@ -1530,7 +1425,7 @@ unsafe fn dot_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
 /// Fused axpy: `dst[i] += alpha * src[i]` using AVX2 FMA.
 #[inline]
 pub fn axpy_f32(dst: &mut [f32], src: &[f32], alpha: f32) {
-    debug_assert_eq!(dst.len(), src.len());
+    assert_eq!(dst.len(), src.len());
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx2")
@@ -1640,8 +1535,8 @@ unsafe fn exp256_ps(x: __m256) -> __m256 {
 /// Vectorized SwiGLU: `dst[i] = silu(gate[i]) * up[i]`
 #[inline]
 pub fn swiglu_row(gate: &[f32], up: &[f32], dst: &mut [f32]) {
-    debug_assert_eq!(gate.len(), up.len());
-    debug_assert_eq!(gate.len(), dst.len());
+    assert_eq!(gate.len(), up.len());
+    assert_eq!(gate.len(), dst.len());
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx2")
@@ -1782,6 +1677,7 @@ unsafe fn softmax_inplace_avx2(scores: &mut [f32]) {
 /// reading `k` only ONCE from cache!
 #[inline]
 pub fn dot4_f32(q0: &[f32], q1: &[f32], q2: &[f32], q3: &[f32], k: &[f32]) -> [f32; 4] {
+    assert!([q0, q1, q2, q3].iter().all(|q| q.len() == k.len()));
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx2")
@@ -1856,6 +1752,11 @@ pub fn axpy4_f32(
     v: &[f32],
     w: [f32; 4],
 ) {
+    assert!(
+        [d0.len(), d1.len(), d2.len(), d3.len()]
+            .iter()
+            .all(|&len| len == v.len())
+    );
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx2")
@@ -1939,6 +1840,7 @@ pub fn zero_center_rms_norm(src: &[f32], dst: &mut [f32], weight: &[f32], eps: f
 /// LayerNorm (elementwise_affine=False) fused with AdaLN modulation: `LN(x) * (1 + scale)`
 #[inline]
 pub fn layer_norm_modulate(src: &[f32], dst: &mut [f32], scale: &[f32], eps: f32) {
+    assert!(dst.len() >= src.len() && scale.len() >= src.len());
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx2")
@@ -2072,6 +1974,7 @@ unsafe fn silu_inplace_avx2(x: &mut [f32]) {
 /// Vectorized gated residual: `x[i] += gate[i] * delta[i]`
 #[inline]
 pub fn gated_residual_add(x: &mut [f32], delta: &[f32], gate: &[f32]) {
+    assert!(delta.len() >= x.len() && gate.len() >= x.len());
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx2")
@@ -2376,8 +2279,7 @@ unsafe fn quantize_probs_u8_k128_avx2(
     }
 }
 
-/// Single-thread AVX-VNNI SageAttention tile for `q_chunk` queries (`[qm, 128]`) of ONE head,
-/// writing `[qm, 128]` into `out_cb(local_q, &[f32; 128])` or contiguous `out_chunk`.
+/// Compatibility entry point for the quantized attention kernel.
 pub fn sdpa_vnni_qchunk(
     q_chunk: &[f32],
     qm: usize,
@@ -2387,247 +2289,65 @@ pub fn sdpa_vnni_qchunk(
     attn_scale: f32,
     out_chunk: &mut [f32],
 ) {
-    debug_assert_eq!(q_chunk.len(), qm * GROUP_SIZE);
-    debug_assert_eq!(out_chunk.len(), qm * GROUP_SIZE);
+    sdpa_qchunk(
+        q_chunk, qm, k_packed, v_packed, total_kv, attn_scale, out_chunk,
+    );
+}
 
-    let kv_tiles = align_up(total_kv, NR_TILE) / NR_TILE;
-    let kv_pad = align_up(total_kv, GROUP_SIZE);
-    let kv_groups = kv_pad / GROUP_SIZE;
-
-    // 1. Quantize Q chunk [qm, 128] -> q_u8 [qm, 128], q_scales [qm] (scaled by attn_scale!)
-    let mut q_u8 = vec![128u8; qm * GROUP_SIZE];
-    let mut q_scales = vec![0.0f32; qm];
-    for r in 0..qm {
-        let src = &q_chunk[r * GROUP_SIZE..(r + 1) * GROUP_SIZE];
-        let qrow = &mut q_u8[r * GROUP_SIZE..(r + 1) * GROUP_SIZE];
-        #[cfg(target_arch = "x86_64")]
-        {
-            if std::arch::is_x86_feature_detected!("avx2") {
-                unsafe {
-                    quantize_row_avx2(src, qrow, &mut q_scales[r..r + 1], GROUP_SIZE, 1);
-                }
-                q_scales[r] *= attn_scale;
-                continue;
-            }
-        }
-        quantize_row_scalar(src, qrow, &mut q_scales[r..r + 1], GROUP_SIZE, 1);
-        q_scales[r] *= attn_scale;
+/// Quantized scaled dot-product attention for one head and a chunk of queries.
+pub fn sdpa_qchunk(
+    q_chunk: &[f32],
+    qm: usize,
+    k_packed: &[u8],
+    v_packed: &[u8],
+    total_kv: usize,
+    attn_scale: f32,
+    out_chunk: &mut [f32],
+) {
+    let mut query = ActQuantBuf::default();
+    query.quantize_impl(q_chunk, qm, GROUP_SIZE, false);
+    for scale in &mut query.scales {
+        *scale *= attn_scale;
     }
 
-    // 2. Scores [qm, total_kv] = Q_u8 @ K_packed^T (k_groups = 1!)
-    let mut scores = vec![0.0f32; qm * total_kv];
-    #[cfg(target_arch = "x86_64")]
-    let use_vnni = std::arch::is_x86_feature_detected!("avxvnni");
-    #[cfg(not(target_arch = "x86_64"))]
-    let use_vnni = false;
+    let k = QuantMatrixView {
+        dtype: TensorDType::Q8K128,
+        n: total_kv,
+        k: GROUP_SIZE,
+        data: k_packed,
+    };
+    let mut scores = vec![0.0; qm.checked_mul(total_kv).expect("attention score size")];
+    matmul_packed(&query, k, None, &mut scores, false);
 
-    for nt in 0..kv_tiles {
-        let n0 = nt * NR_TILE;
-        let n_valid = (total_kv - n0).min(NR_TILE);
-        let w_tile = unsafe { k_packed.as_ptr().add(nt * Q8K128_BLOCK_BYTES) };
-        let mut r = 0;
-        while r + 6 <= qm {
-            unsafe {
-                #[cfg(target_arch = "x86_64")]
-                if use_vnni {
-                    microkernel_q8_6x16_vnni_1g(
-                        q_u8.as_ptr().add(r * GROUP_SIZE),
-                        q_scales.as_ptr().add(r),
-                        w_tile,
-                        scores.as_mut_ptr().add(r * total_kv + n0),
-                        total_kv,
-                        n_valid,
-                    );
-                } else {
-                    microkernel_q8_scalar(
-                        q_u8.as_ptr().add(r * GROUP_SIZE),
-                        q_scales.as_ptr().add(r),
-                        w_tile,
-                        scores.as_mut_ptr().add(r * total_kv + n0),
-                        None,
-                        6,
-                        GROUP_SIZE,
-                        1,
-                        total_kv,
-                        n_valid,
-                    );
-                }
-                #[cfg(not(target_arch = "x86_64"))]
-                microkernel_q8_scalar(
-                    q_u8.as_ptr().add(r * GROUP_SIZE),
-                    q_scales.as_ptr().add(r),
-                    w_tile,
-                    scores.as_mut_ptr().add(r * total_kv + n0),
-                    None,
-                    6,
-                    GROUP_SIZE,
-                    1,
-                    total_kv,
-                    n_valid,
-                );
-            }
-            r += 6;
-        }
-        let rem = qm - r;
-        if rem > 0 {
-            unsafe {
-                #[cfg(target_arch = "x86_64")]
-                if use_vnni {
-                    microkernel_q8_remx16_vnni(
-                        q_u8.as_ptr().add(r * GROUP_SIZE),
-                        q_scales.as_ptr().add(r),
-                        w_tile,
-                        scores.as_mut_ptr().add(r * total_kv + n0),
-                        None,
-                        rem,
-                        GROUP_SIZE,
-                        1,
-                        total_kv,
-                        n_valid,
-                    );
-                } else {
-                    microkernel_q8_scalar(
-                        q_u8.as_ptr().add(r * GROUP_SIZE),
-                        q_scales.as_ptr().add(r),
-                        w_tile,
-                        scores.as_mut_ptr().add(r * total_kv + n0),
-                        None,
-                        rem,
-                        GROUP_SIZE,
-                        1,
-                        total_kv,
-                        n_valid,
-                    );
-                }
-                #[cfg(not(target_arch = "x86_64"))]
-                microkernel_q8_scalar(
-                    q_u8.as_ptr().add(r * GROUP_SIZE),
-                    q_scales.as_ptr().add(r),
-                    w_tile,
-                    scores.as_mut_ptr().add(r * total_kv + n0),
-                    None,
-                    rem,
-                    GROUP_SIZE,
-                    1,
-                    total_kv,
-                    n_valid,
-                );
-            }
+    let kv_groups = total_kv.div_ceil(GROUP_SIZE);
+    let kv_pad = kv_groups
+        .checked_mul(GROUP_SIZE)
+        .expect("attention key size");
+    let mut probs = ActQuantBuf {
+        q_u8: vec![0; qm.checked_mul(kv_pad).expect("attention probability size")],
+        scales: vec![0.0; qm.checked_mul(kv_groups).expect("attention scale size")],
+        m: qm,
+        k_pad: kv_pad,
+        k_groups: kv_groups,
+    };
+    if total_kv != 0 {
+        for (r, srow) in scores.chunks_exact_mut(total_kv).enumerate() {
+            softmax_inplace(srow);
+            quantize_probs_u8_k128(
+                srow,
+                &mut probs.q_u8[r * kv_pad..(r + 1) * kv_pad],
+                &mut probs.scales[r * kv_groups..(r + 1) * kv_groups],
+                kv_groups,
+            );
         }
     }
-
-    // 3. Softmax + quantize P [qm, kv_pad] -> u8 [0..255]
-    let mut p_u8 = vec![0u8; qm * kv_pad];
-    let mut p_scales = vec![0.0f32; qm * kv_groups];
-    for r in 0..qm {
-        let srow = &mut scores[r * total_kv..(r + 1) * total_kv];
-        softmax_inplace(srow);
-        quantize_probs_u8_k128(
-            srow,
-            &mut p_u8[r * kv_pad..(r + 1) * kv_pad],
-            &mut p_scales[r * kv_groups..(r + 1) * kv_groups],
-            kv_groups,
-        );
-    }
-
-    // 4. Out [qm, 128] = P_u8 @ V_packed^T (8 N-tiles of 16, w_bias = 0!)
-    let v_tile_stride = kv_groups * Q8K128_BLOCK_BYTES;
-    for nt in 0..(GROUP_SIZE / NR_TILE) {
-        let n0 = nt * NR_TILE;
-        let w_tile = unsafe { v_packed.as_ptr().add(nt * v_tile_stride) };
-        let mut r = 0;
-        while r + 6 <= qm {
-            unsafe {
-                #[cfg(target_arch = "x86_64")]
-                if use_vnni {
-                    microkernel_q8_6x16_vnni(
-                        p_u8.as_ptr().add(r * kv_pad),
-                        p_scales.as_ptr().add(r * kv_groups),
-                        w_tile,
-                        out_chunk.as_mut_ptr().add(r * GROUP_SIZE + n0),
-                        None,
-                        kv_pad,
-                        kv_groups,
-                        GROUP_SIZE,
-                        NR_TILE,
-                    );
-                } else {
-                    microkernel_q8_scalar(
-                        p_u8.as_ptr().add(r * kv_pad),
-                        p_scales.as_ptr().add(r * kv_groups),
-                        w_tile,
-                        out_chunk.as_mut_ptr().add(r * GROUP_SIZE + n0),
-                        None,
-                        6,
-                        kv_pad,
-                        kv_groups,
-                        GROUP_SIZE,
-                        NR_TILE,
-                    );
-                }
-                #[cfg(not(target_arch = "x86_64"))]
-                microkernel_q8_scalar(
-                    p_u8.as_ptr().add(r * kv_pad),
-                    p_scales.as_ptr().add(r * kv_groups),
-                    w_tile,
-                    out_chunk.as_mut_ptr().add(r * GROUP_SIZE + n0),
-                    None,
-                    6,
-                    kv_pad,
-                    kv_groups,
-                    GROUP_SIZE,
-                    NR_TILE,
-                );
-            }
-            r += 6;
-        }
-        let rem = qm - r;
-        if rem > 0 {
-            unsafe {
-                #[cfg(target_arch = "x86_64")]
-                if use_vnni {
-                    microkernel_q8_remx16_vnni(
-                        p_u8.as_ptr().add(r * kv_pad),
-                        p_scales.as_ptr().add(r * kv_groups),
-                        w_tile,
-                        out_chunk.as_mut_ptr().add(r * GROUP_SIZE + n0),
-                        None,
-                        rem,
-                        kv_pad,
-                        kv_groups,
-                        GROUP_SIZE,
-                        NR_TILE,
-                    );
-                } else {
-                    microkernel_q8_scalar(
-                        p_u8.as_ptr().add(r * kv_pad),
-                        p_scales.as_ptr().add(r * kv_groups),
-                        w_tile,
-                        out_chunk.as_mut_ptr().add(r * GROUP_SIZE + n0),
-                        None,
-                        rem,
-                        kv_pad,
-                        kv_groups,
-                        GROUP_SIZE,
-                        NR_TILE,
-                    );
-                }
-                #[cfg(not(target_arch = "x86_64"))]
-                microkernel_q8_scalar(
-                    p_u8.as_ptr().add(r * kv_pad),
-                    p_scales.as_ptr().add(r * kv_groups),
-                    w_tile,
-                    out_chunk.as_mut_ptr().add(r * GROUP_SIZE + n0),
-                    None,
-                    rem,
-                    kv_pad,
-                    kv_groups,
-                    GROUP_SIZE,
-                    NR_TILE,
-                );
-            }
-        }
-    }
+    let v = QuantMatrixView {
+        dtype: TensorDType::Q8K128,
+        n: GROUP_SIZE,
+        k: total_kv,
+        data: v_packed,
+    };
+    matmul_packed(&probs, v, None, out_chunk, false);
 }
 
 #[cfg(test)]

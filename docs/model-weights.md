@@ -1,10 +1,8 @@
 # Haidass Image model files
 
-The engine does not contain or automatically download weights. The planned
-engine tag is `engine-v0.1.0`; the planned compatible weight tag is
-`weights-v0.1.0`. Neither tag name by itself indicates that binary assets
-have been published. The engine is built and tested independently of model
-downloads by CI.
+Engine releases and model weights are distributed separately. The Engine CI
+builds and tests the executables without weights. Compatible HIMG0001 research
+bundles are available under the [`weights-v0.1.0` release](https://github.com/Haidass/Haidass_Image_rs/releases/tag/weights-v0.1.0).
 
 ## Source revisions used for conversion
 

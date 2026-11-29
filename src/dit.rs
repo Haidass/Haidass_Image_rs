@@ -13,12 +13,17 @@
 use crate::format::{HimgFile, QuantMatrixView};
 use crate::simd::{
     axpy_f32, dot_f32, gated_residual_add, gelu_tanh, layer_norm_modulate, linear, matmul_f32,
-    pack_attn_k_q8, pack_attn_v_q8, rms_norm_inplace, sdpa_vnni_qchunk, silu, swiglu_row,
+    pack_attn_k_q8, pack_attn_v_q8, rms_norm_inplace, sdpa_qchunk, silu, swiglu_row,
     zero_center_rms_norm, ActQuantBuf,
 };
 use anyhow::Result;
 use rayon::prelude::*;
 use std::time::Instant;
+
+#[cfg(haidass_coreml)]
+mod coreml;
+#[cfg(haidass_coreml)]
+pub use coreml::CoreMlDit;
 
 pub const DIT_LAYERS: usize = 34;
 pub const DIT_HEADS: usize = 9;
@@ -446,8 +451,46 @@ impl<'a> DitModel<'a> {
         uncond_ctx: &[f32],
         uncond_len: usize,
         cfg: &SampleConfig,
-        mut progress_cb: impl FnMut(usize, usize, f64),
+        progress_cb: impl FnMut(usize, usize, f64),
     ) -> SampleStats {
+        self.sample_impl(
+            latent_chw, cond_ctx, cond_len, uncond_ctx, uncond_len, cfg,
+            #[cfg(haidass_coreml)]
+            None,
+            progress_cb,
+        ).expect("CPU DiT sampling is infallible")
+    }
+
+    /// Run the same sampler with an exported Core ML image-token DiT.
+    #[cfg(haidass_coreml)]
+    pub fn sample_coreml(
+        &self,
+        latent_chw: &mut [f32],
+        cond_ctx: &[f32],
+        cond_len: usize,
+        uncond_ctx: &[f32],
+        uncond_len: usize,
+        cfg: &SampleConfig,
+        coreml: &mut CoreMlDit,
+        progress_cb: impl FnMut(usize, usize, f64),
+    ) -> Result<SampleStats> {
+        self.sample_impl(
+            latent_chw, cond_ctx, cond_len, uncond_ctx, uncond_len, cfg,
+            Some(coreml), progress_cb,
+        )
+    }
+
+    fn sample_impl(
+        &self,
+        latent_chw: &mut [f32],
+        cond_ctx: &[f32],
+        cond_len: usize,
+        uncond_ctx: &[f32],
+        uncond_len: usize,
+        cfg: &SampleConfig,
+        #[cfg(haidass_coreml)] mut coreml: Option<&mut CoreMlDit>,
+        mut progress_cb: impl FnMut(usize, usize, f64),
+    ) -> Result<SampleStats> {
         let cells = cfg.latent_h * cfg.latent_w;
         assert_eq!(latent_chw.len(), DIT_IN_CH * cells);
 
@@ -457,6 +500,10 @@ impl<'a> DitModel<'a> {
         let kv_uncond = self.prefill_text(uncond_ctx, uncond_len);
         let rope_img_c = RopeTable::build_image(cond_len, cfg.latent_h, cfg.latent_w);
         let rope_img_u = RopeTable::build_image(uncond_len, cfg.latent_h, cfg.latent_w);
+        #[cfg(haidass_coreml)]
+        if let Some(backend) = coreml.as_deref_mut() {
+            backend.prepare(&kv_cond, &kv_uncond, &rope_img_c, &rope_img_u)?;
+        }
         let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
         // 2. Build timestep schedule
@@ -543,7 +590,9 @@ impl<'a> DitModel<'a> {
                     } else {
                         None
                     },
-                );
+                    #[cfg(haidass_coreml)]
+                    coreml.as_deref_mut(),
+                )?;
                 total_evals += 1;
                 if cfg.cache_thresh > 0.0 {
                     cached_vel.resize(vel.len(), 0.0);
@@ -574,7 +623,9 @@ impl<'a> DitModel<'a> {
                         &mut ws,
                         &mut vel2,
                         None,
-                    );
+                        #[cfg(haidass_coreml)]
+                        coreml.as_deref_mut(),
+                    )?;
                     total_evals += 1;
                     apply_velocity_chw(latent_chw, &vel2, dt, cells);
                 }
@@ -599,7 +650,9 @@ impl<'a> DitModel<'a> {
                             &mut ws,
                             &mut vel2,
                             None,
-                        );
+                            #[cfg(haidass_coreml)]
+                            coreml.as_deref_mut(),
+                        )?;
                         total_evals += 1;
                         for i in 0..vel.len() {
                             vel[i] = 0.5 * (vel[i] + vel2[i]);
@@ -612,13 +665,13 @@ impl<'a> DitModel<'a> {
             progress_cb(step + 1, steps, step_start.elapsed().as_secs_f64() * 1000.0);
         }
 
-        SampleStats {
+        Ok(SampleStats {
             prefill_ms,
             denoise_ms: t_denoise.elapsed().as_secs_f64() * 1000.0,
             total_evals,
             cached_steps,
             cfg_skipped_steps,
-        }
+        })
     }
 
     fn compute_mod_input_rel_diff(
@@ -675,7 +728,8 @@ impl<'a> DitModel<'a> {
         ws: &mut StepWorkspace,
         vel_out: &mut [f32],
         mut save_mod_in: Option<&mut Vec<f32>>,
-    ) {
+        #[cfg(haidass_coreml)] coreml: Option<&mut CoreMlDit>,
+    ) -> Result<()> {
         let streams = if use_cfg { 2 } else { 1 };
         let m = streams * cells;
 
@@ -712,7 +766,21 @@ impl<'a> DitModel<'a> {
         let half = DIT_HEAD_DIM / 2;
         let attn_scale = 1.0 / (DIT_HEAD_DIM as f32).sqrt();
 
-        for (layer_idx, block) in self.blocks.iter().enumerate() {
+        let blocks = self.blocks.as_slice();
+        #[cfg(haidass_coreml)]
+        let blocks = if let Some(backend) = coreml {
+            if let Some(save) = save_mod_in.as_deref_mut() {
+                save.resize(cells * DIT_DIM, 0.0);
+                save.par_chunks_mut(DIT_DIM)
+                    .zip(x_slice.par_chunks(DIT_DIM))
+                    .for_each(|(dst, src)| layer_norm_modulate(src, dst, scale1, DIT_EPS));
+            }
+            backend.run(x_slice, &mods)?;
+            &blocks[..0]
+        } else {
+            blocks
+        };
+        for (layer_idx, block) in blocks.iter().enumerate() {
             // 1. Modulate 1 (parallel over tokens)
             x_mod
                 .par_chunks_mut(DIT_DIM)
@@ -783,7 +851,7 @@ impl<'a> DitModel<'a> {
                 }
             });
 
-            // 4. Parallel AVX-VNNI SageAttention (Q8 QK^T + U8xI8 PV) over all (streams * 9) heads!
+            // 4. Parallel quantized attention (Q8 QK^T + U8xI8 PV) over all (streams * 9) heads!
             let total_heads = streams * DIT_HEADS;
             // Pack K and V once per head in parallel
             let packed_kv: Vec<(Vec<u8>, Vec<u8>, usize)> = (0..total_heads)
@@ -825,7 +893,7 @@ impl<'a> DitModel<'a> {
                 let q_img = &ws.q_heads[(head_global * cells + q0) * DIT_HEAD_DIM
                     ..(head_global * cells + q1) * DIT_HEAD_DIM];
                 let mut out_chunk = vec![0.0f32; qm * DIT_HEAD_DIM];
-                sdpa_vnni_qchunk(q_img, qm, kp, vp, total_kv, attn_scale, &mut out_chunk);
+                sdpa_qchunk(q_img, qm, kp, vp, total_kv, attn_scale, &mut out_chunk);
 
                 unsafe {
                     let base = attn_out_ptr as *mut f32;
@@ -915,6 +983,7 @@ impl<'a> DitModel<'a> {
         } else {
             vel_out.copy_from_slice(&pred[..cells * DIT_IN_CH]);
         }
+        Ok(())
     }
 }
 
