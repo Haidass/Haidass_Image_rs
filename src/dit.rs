@@ -10,11 +10,11 @@
 //! - Configurable Euler / Heun / Midpoint ODE samplers, optional TeaCache step skipping,
 //!   and optional late-step CFG skipping.
 
-use crate::format::{HimgFile, QuantMatrixView};
+use crate::format::{HimgFile, QuantMatrixView, TensorDType};
 use crate::simd::{
     axpy_f32, dot_f32, gated_residual_add, gelu_tanh, layer_norm_modulate, linear, matmul_f32,
-    pack_attn_k_q8, pack_attn_v_q8, rms_norm_inplace, sdpa_qchunk, silu, swiglu_row,
-    zero_center_rms_norm, ActQuantBuf,
+    pack_attn_k_q8, pack_attn_v_q8, rms_norm_inplace, sdpa_f32_qchunk, sdpa_qchunk, silu,
+    swiglu_row, zero_center_rms_norm, ActQuantBuf,
 };
 use anyhow::Result;
 use rayon::prelude::*;
@@ -52,6 +52,8 @@ pub struct SampleConfig {
     pub cache_thresh: f32,
     /// Skip CFG (unconditional pass) when `t <= cfg_skip_below` (0.0 = disabled / exact).
     pub cfg_skip_below: f32,
+    /// Force exact unquantized FP32 SDPA (automatically enabled for F32/BF16 models).
+    pub fp32_attention: bool,
     pub latent_h: usize,
     pub latent_w: usize,
 }
@@ -65,6 +67,7 @@ impl Default for SampleConfig {
             sampler: Sampler::Euler,
             cache_thresh: 0.0,
             cfg_skip_below: 0.0,
+            fp32_attention: false,
             latent_h: 32,
             latent_w: 32,
         }
@@ -203,6 +206,13 @@ fn apply_rope_interleaved(vec: &mut [f32], cos: &[f32], sin: &[f32]) {
 }
 
 impl<'a> DitModel<'a> {
+    /// Returns true if the DiT transformer blocks use unquantized full/native precision (F32 or BF16).
+    pub fn is_unquantized(&self) -> bool {
+        self.blocks
+            .first()
+            .is_some_and(|b| matches!(b.qkv.dtype, TensorDType::F32 | TensorDType::BF16))
+    }
+
     /// Load either base (`prefix = "dit"`) or writing-LoRA-merged (`prefix = "dit_writing"`) backbone.
     pub fn load(file: &'a HimgFile, prefix: &str) -> Result<Self> {
         let img_in = file.f32_slice(&format!("{prefix}.img_in"))?.1;
@@ -573,12 +583,14 @@ impl<'a> DitModel<'a> {
             }
 
             if !reused {
+                let use_fp32_attn = cfg.fp32_attention || self.is_unquantized();
                 self.eval_velocity(
                     latent_chw,
                     cells,
                     t_cur,
                     cfg.cfg,
                     use_cfg,
+                    use_fp32_attn,
                     &kv_cond,
                     &kv_uncond,
                     &rope_img_c,
@@ -610,12 +622,14 @@ impl<'a> DitModel<'a> {
                     apply_velocity_chw(&mut latent_tmp, &vel, 0.5 * dt, cells);
                     let use_cfg_mid =
                         cfg.cfg != 1.0 && !(cfg.cfg_skip_below > 0.0 && t_mid <= cfg.cfg_skip_below);
+                    let use_fp32_attn = cfg.fp32_attention || self.is_unquantized();
                     self.eval_velocity(
                         &latent_tmp,
                         cells,
                         t_mid,
                         cfg.cfg,
                         use_cfg_mid,
+                        use_fp32_attn,
                         &kv_cond,
                         &kv_uncond,
                         &rope_img_c,
@@ -637,12 +651,14 @@ impl<'a> DitModel<'a> {
                         apply_velocity_chw(&mut latent_tmp, &vel, dt, cells);
                         let use_cfg_next = cfg.cfg != 1.0
                             && !(cfg.cfg_skip_below > 0.0 && t_next <= cfg.cfg_skip_below);
+                        let use_fp32_attn = cfg.fp32_attention || self.is_unquantized();
                         self.eval_velocity(
                             &latent_tmp,
                             cells,
                             t_next,
                             cfg.cfg,
                             use_cfg_next,
+                            use_fp32_attn,
                             &kv_cond,
                             &kv_uncond,
                             &rope_img_c,
@@ -721,6 +737,7 @@ impl<'a> DitModel<'a> {
         t: f32,
         cfg_scale: f32,
         use_cfg: bool,
+        use_fp32_attn: bool,
         kv_cond: &PrefixKvCache,
         kv_uncond: &PrefixKvCache,
         rope_img_c: &RopeTable,
@@ -851,63 +868,144 @@ impl<'a> DitModel<'a> {
                 }
             });
 
-            // 4. Parallel quantized attention (Q8 QK^T + U8xI8 PV) over all (streams * 9) heads!
+            // 4. Parallel SDPA over all (streams * 9) heads:
+            //    - Exact unquantized FP32 SDPA for F32/BF16 models (or --fp32-attention)
+            //    - Quantized Q8 QK^T + U8xI8 PV SDPA for quantized Q8/Q4 models
             let total_heads = streams * DIT_HEADS;
-            // Pack K and V once per head in parallel
-            let packed_kv: Vec<(Vec<u8>, Vec<u8>, usize)> = (0..total_heads)
-                .into_par_iter()
-                .map(|head_global| {
-                    let stream = head_global / DIT_HEADS;
-                    let h = head_global % DIT_HEADS;
-                    let kv = if stream == 0 { kv_cond } else { kv_uncond };
-                    let text_len = kv.seq_len;
-                    let (k_txt_all, v_txt_all) = &kv.layers[layer_idx];
-                    let k_txt = &k_txt_all
-                        [h * text_len * DIT_HEAD_DIM..(h + 1) * text_len * DIT_HEAD_DIM];
-                    let v_txt = &v_txt_all
-                        [h * text_len * DIT_HEAD_DIM..(h + 1) * text_len * DIT_HEAD_DIM];
-                    let k_img = &ws.k_heads
-                        [head_global * cells * DIT_HEAD_DIM..(head_global + 1) * cells * DIT_HEAD_DIM];
-                    let v_img = &ws.v_heads
-                        [head_global * cells * DIT_HEAD_DIM..(head_global + 1) * cells * DIT_HEAD_DIM];
-                    let kp = pack_attn_k_q8(k_txt, k_img);
-                    let vp = pack_attn_v_q8(v_txt, v_img);
-                    (kp, vp, text_len + cells)
-                })
-                .collect();
-
             let q_tile = 48usize; // multiple of 6 -> hits 6x16 fast path with zero remainder overhead!
             let q_blocks = (cells + q_tile - 1) / q_tile;
             let attn_out_ptr = attn_out.as_mut_ptr() as usize;
 
-            (0..total_heads * q_blocks).into_par_iter().for_each(|task| {
-                let head_global = task / q_blocks;
-                let qb = task % q_blocks;
-                let stream = head_global / DIT_HEADS;
-                let h = head_global % DIT_HEADS;
-                let q0 = qb * q_tile;
-                let q1 = (q0 + q_tile).min(cells);
-                let qm = q1 - q0;
+            if use_fp32_attn {
+                let fp32_kv: Vec<(Vec<f32>, Vec<f32>, usize)> = (0..total_heads)
+                    .into_par_iter()
+                    .map(|head_global| {
+                        let stream = head_global / DIT_HEADS;
+                        let h = head_global % DIT_HEADS;
+                        let kv = if stream == 0 { kv_cond } else { kv_uncond };
+                        let text_len = kv.seq_len;
+                        let total_kv = text_len + cells;
+                        let (k_txt_all, v_txt_all) = &kv.layers[layer_idx];
+                        let k_txt = &k_txt_all
+                            [h * text_len * DIT_HEAD_DIM..(h + 1) * text_len * DIT_HEAD_DIM];
+                        let v_txt = &v_txt_all
+                            [h * text_len * DIT_HEAD_DIM..(h + 1) * text_len * DIT_HEAD_DIM];
+                        let k_img = &ws.k_heads[head_global * cells * DIT_HEAD_DIM
+                            ..(head_global + 1) * cells * DIT_HEAD_DIM];
+                        let v_img = &ws.v_heads[head_global * cells * DIT_HEAD_DIM
+                            ..(head_global + 1) * cells * DIT_HEAD_DIM];
 
-                let (ref kp, ref vp, total_kv) = packed_kv[head_global];
-                let q_img = &ws.q_heads[(head_global * cells + q0) * DIT_HEAD_DIM
-                    ..(head_global * cells + q1) * DIT_HEAD_DIM];
-                let mut out_chunk = vec![0.0f32; qm * DIT_HEAD_DIM];
-                sdpa_qchunk(q_img, qm, kp, vp, total_kv, attn_scale, &mut out_chunk);
+                        let mut k_full = Vec::with_capacity(total_kv * DIT_HEAD_DIM);
+                        k_full.extend_from_slice(k_txt);
+                        k_full.extend_from_slice(k_img);
 
-                unsafe {
-                    let base = attn_out_ptr as *mut f32;
-                    for r in 0..qm {
-                        let tok_idx = stream * cells + q0 + r;
-                        let dst = base.add(tok_idx * DIT_DIM + h * DIT_HEAD_DIM);
-                        std::ptr::copy_nonoverlapping(
-                            out_chunk.as_ptr().add(r * DIT_HEAD_DIM),
-                            dst,
-                            DIT_HEAD_DIM,
-                        );
+                        let mut v_t = vec![0.0f32; DIT_HEAD_DIM * total_kv];
+                        for s in 0..text_len {
+                            let row = &v_txt[s * DIT_HEAD_DIM..(s + 1) * DIT_HEAD_DIM];
+                            for d in 0..DIT_HEAD_DIM {
+                                v_t[d * total_kv + s] = row[d];
+                            }
+                        }
+                        for s in 0..cells {
+                            let row = &v_img[s * DIT_HEAD_DIM..(s + 1) * DIT_HEAD_DIM];
+                            for d in 0..DIT_HEAD_DIM {
+                                v_t[d * total_kv + text_len + s] = row[d];
+                            }
+                        }
+                        (k_full, v_t, total_kv)
+                    })
+                    .collect();
+
+                (0..total_heads * q_blocks).into_par_iter().for_each(|task| {
+                    let head_global = task / q_blocks;
+                    let qb = task % q_blocks;
+                    let stream = head_global / DIT_HEADS;
+                    let h = head_global % DIT_HEADS;
+                    let q0 = qb * q_tile;
+                    let q1 = (q0 + q_tile).min(cells);
+                    let qm = q1 - q0;
+
+                    let (ref k_full, ref v_t, total_kv) = fp32_kv[head_global];
+                    let q_img = &ws.q_heads[(head_global * cells + q0) * DIT_HEAD_DIM
+                        ..(head_global * cells + q1) * DIT_HEAD_DIM];
+                    let mut out_chunk = vec![0.0f32; qm * DIT_HEAD_DIM];
+                    sdpa_f32_qchunk(
+                        q_img,
+                        qm,
+                        k_full,
+                        v_t,
+                        total_kv,
+                        DIT_HEAD_DIM,
+                        attn_scale,
+                        &mut out_chunk,
+                    );
+
+                    unsafe {
+                        let base = attn_out_ptr as *mut f32;
+                        for r in 0..qm {
+                            let tok_idx = stream * cells + q0 + r;
+                            let dst = base.add(tok_idx * DIT_DIM + h * DIT_HEAD_DIM);
+                            std::ptr::copy_nonoverlapping(
+                                out_chunk.as_ptr().add(r * DIT_HEAD_DIM),
+                                dst,
+                                DIT_HEAD_DIM,
+                            );
+                        }
                     }
-                }
-            });
+                });
+            } else {
+                // Pack K and V once per head in parallel
+                let packed_kv: Vec<(Vec<u8>, Vec<u8>, usize)> = (0..total_heads)
+                    .into_par_iter()
+                    .map(|head_global| {
+                        let stream = head_global / DIT_HEADS;
+                        let h = head_global % DIT_HEADS;
+                        let kv = if stream == 0 { kv_cond } else { kv_uncond };
+                        let text_len = kv.seq_len;
+                        let (k_txt_all, v_txt_all) = &kv.layers[layer_idx];
+                        let k_txt = &k_txt_all
+                            [h * text_len * DIT_HEAD_DIM..(h + 1) * text_len * DIT_HEAD_DIM];
+                        let v_txt = &v_txt_all
+                            [h * text_len * DIT_HEAD_DIM..(h + 1) * text_len * DIT_HEAD_DIM];
+                        let k_img = &ws.k_heads[head_global * cells * DIT_HEAD_DIM
+                            ..(head_global + 1) * cells * DIT_HEAD_DIM];
+                        let v_img = &ws.v_heads[head_global * cells * DIT_HEAD_DIM
+                            ..(head_global + 1) * cells * DIT_HEAD_DIM];
+                        let kp = pack_attn_k_q8(k_txt, k_img);
+                        let vp = pack_attn_v_q8(v_txt, v_img);
+                        (kp, vp, text_len + cells)
+                    })
+                    .collect();
+
+                (0..total_heads * q_blocks).into_par_iter().for_each(|task| {
+                    let head_global = task / q_blocks;
+                    let qb = task % q_blocks;
+                    let stream = head_global / DIT_HEADS;
+                    let h = head_global % DIT_HEADS;
+                    let q0 = qb * q_tile;
+                    let q1 = (q0 + q_tile).min(cells);
+                    let qm = q1 - q0;
+
+                    let (ref kp, ref vp, total_kv) = packed_kv[head_global];
+                    let q_img = &ws.q_heads[(head_global * cells + q0) * DIT_HEAD_DIM
+                        ..(head_global * cells + q1) * DIT_HEAD_DIM];
+                    let mut out_chunk = vec![0.0f32; qm * DIT_HEAD_DIM];
+                    sdpa_qchunk(q_img, qm, kp, vp, total_kv, attn_scale, &mut out_chunk);
+
+                    unsafe {
+                        let base = attn_out_ptr as *mut f32;
+                        for r in 0..qm {
+                            let tok_idx = stream * cells + q0 + r;
+                            let dst = base.add(tok_idx * DIT_DIM + h * DIT_HEAD_DIM);
+                            std::ptr::copy_nonoverlapping(
+                                out_chunk.as_ptr().add(r * DIT_HEAD_DIM),
+                                dst,
+                                DIT_HEAD_DIM,
+                            );
+                        }
+                    }
+                });
+            }
 
             // 5. O projection + gated residual
             linear(attn_out, m, block.to_out, None, o_out, &mut ws.act_buf);

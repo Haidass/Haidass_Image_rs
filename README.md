@@ -73,21 +73,22 @@ Release builds compiled with Rust 1.100.0 and run with 8 Rayon threads. The scal
 ## Benchmarks (Intel Core i7-12700, 12C/20T, AVX-VNNI, `--threads 16`, 512×512)
 
 ### Model Size Compression
-| Bundle | Original HF Safetensors | `.himg` (`q8`, Recommended) | `.himg` (`q4-mixed`) |
-|---|---:|---:|---:|
-| Main (Qwen3 + DiT Base + VAE + Tokenizer) | 3,862 MB | **1,503 MB** (2.57× smaller) | **1,013 MB** (3.81× smaller) |
-| Writing LoRA (pre-merged DiT) | +383 MB (F32 LoRA) | **636 MB** (0% overhead) | **356 MB** |
+| Bundle | Original HF Safetensors | `.himg` (`f32`, Pure FP32) | `.himg` (`bf16`, Lossless Native) | `.himg` (`q8`, Fast) | `.himg` (`q4-mixed`) |
+|---|---:|---:|---:|---:|---:|
+| Main (Qwen3 + DiT Base + VAE + Tokenizer) | 3,862 MB | **5,531 MB** | **3,275 MB** (100% lossless vs F32) | **1,503 MB** (2.57× smaller) | **1,013 MB** (3.81× smaller) |
+| Writing LoRA (pre-merged DiT) | +383 MB (F32 LoRA) | **2,279 MB** | **1,161 MB** | **636 MB** (0% overhead) | **356 MB** |
 
-### End-to-End 512×512 Generation Latency
-| Mode | Quant | Steps (Evals / Cached) | Qwen3 | DiT Prefill | DiT Denoise | VAE Decode | **Total E2E** | Quality Notes |
+### End-to-End 512×512 Generation Latency (Same PyTorch Initial Latent `seed=71204`)
+| Mode | Quant | Attn | Steps (Evals / Cached) | Qwen3 | DiT Denoise | VAE Decode | **Total E2E** | PSNR / MAE vs F32 |
 |---|---|---|---:|---:|---:|---:|---:|---|
-| `--preset quality` | `q8` | 50 (50 / 0) | 117 ms | 157 ms | 71.65 s | 4.51 s | **76.72 s** | Exact 50-step reference |
-| `--preset balanced` | `q8` | 28 (16 / 12) | 120 ms | 177 ms | 23.89 s | 4.60 s | **29.09 s** | Virtually identical to quality |
-| `--preset balanced` (Writing LoRA) | `q8` | 28 (16 / 12) | 118 ms | 162 ms | 21.13 s | 3.95 s | **25.65 s** | Crisp auto-routed text |
-| `--preset fast` | `q8` | 20 (12 / 8) | 114 ms | 161 ms | 12.95 s | 3.76 s | **17.28 s** | Clean, slightly softer bg |
-| `--preset fast` | `q4-mixed` | 20 (12 / 8) | 88 ms | 126 ms | 18.04 s | 4.16 s | **22.71 s** | Slower & degraded on 0.6B DiT |
+| `--preset quality` | `f32` | `fp32` | 50 (50 / 0) | 316 ms | 236.43 s | 8.98 s | **246.44 s** | Baseline (`cos=1.000000` vs PyTorch) |
+| `--preset quality` | `bf16` | `fp32` | 50 (50 / 0) | 265 ms | 232.76 s | 9.26 s | **242.92 s** | **PSNR ∞ / MAE 0.00** (pixel-identical to F32!) |
+| `--preset balanced` | `f32` | `fp32` | 28 (16 / 12) | 287 ms | 69.98 s | 8.96 s | **79.92 s** | 17.98 dB / 16.94 (keeps exact pose & fur texture) |
+| `--preset quality` | `q8` | `q8` | 50 (50 / 0) | 115 ms | 74.91 s | 3.83 s | **79.28 s** | 20.21 dB / 14.55 (layout/pose drift under CFG=8) |
+| `--preset balanced` | `q8` | `q8` | 28 (17 / 11) | 110 ms | 23.97 s | 3.78 s | **28.28 s** | 17.33 dB / 23.00 (fast preview) |
+| `--preset quality` | `q4-mixed` | `q8` | 50 (50 / 0) | 141 ms | 78.07 s | 4.45 s | **83.14 s** | 12.76 dB / 40.39 (degraded details) |
 
-> **Why `q8` beats `q4` on CPU for this model**: At `M = 2048` (CFG-batched 32×32 latents), DiT linear layers are compute-bound rather than memory-bandwidth-bound. `Q8K128` avoids 4-bit nibble unpacking overhead (3.27 TOPS vs 2.74 TOPS) and preserves near-lossless `0.999959` cosine similarity vs FP32, whereas symmetric 4-bit `Q4K128` degrades fine details on the 0.6B DiT.
+> **Full-Precision (`--quant f32` / `--quant bf16`)**: Unquantized bundles automatically use the register-blocked `6×16` AVX2+FMA SGEMM (or Apple Accelerate BLAS on macOS) and exact FP32 attention (`sdpa_f32_qchunk`), achieving `cosine = 1.00000000` (`rel_L2 = 3.7e-6`) against PyTorch FP32 while running ~2× faster than PyTorch CPU. Because original HF `dit.safetensors` and `Qwen3-0.6B` weights are natively BF16 while norms and VAE remain F32, `--quant bf16` produces **bit-for-bit identical 512×512 PNG pixels** to `--quant f32` at 41% smaller size (`3.28 GB` vs `5.53 GB`).
 
 ## Quick Start
 
@@ -101,8 +102,25 @@ The end-to-end timings above were measured on one Windows AVX-VNNI machine.
 Engine archives are independent of model data. See [model provenance and format](docs/model-weights.md)
 before downloading or converting weights.
 
-### 2. Convert & Quantize Hugging Face Models (~3.6 seconds)
+### 2. Convert Hugging Face Models (Lossless Full-Precision or Quantized)
 ```powershell
+# Lossless native full precision (BF16 DiT/Qwen3 + F32 norms & VAE, 3.28 GB, pixel-identical to F32)
+.\target\release\haidass-convert.exe `
+  --model-dir models\Haidass-Image-Instruct `
+  --text-encoder-dir models\Qwen3-0.6B `
+  --quant bf16 `
+  --output models\haidass-bf16.himg `
+  --writing-output models\haidass-bf16-writing.himg
+
+# Pure unquantized F32 everywhere (5.53 GB)
+.\target\release\haidass-convert.exe `
+  --model-dir models\Haidass-Image-Instruct `
+  --text-encoder-dir models\Qwen3-0.6B `
+  --quant f32 `
+  --output models\haidass-f32.himg `
+  --writing-output models\haidass-f32-writing.himg
+
+# Fast Q8 quantized bundle (1.50 GB)
 .\target\release\haidass-convert.exe `
   --model-dir models\Haidass-Image-Instruct `
   --text-encoder-dir models\Qwen3-0.6B `

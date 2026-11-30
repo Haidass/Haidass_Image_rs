@@ -18,13 +18,15 @@ use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum QuantMode {
-    /// W8A8 (Q8K128) for DiT, Qwen3, and VAE heavy convs (~1.35 GB, near-lossless)
+    /// W8A8 (Q8K128) for DiT, Qwen3, and VAE heavy convs (~1.50 GB)
     Q8,
-    /// W4A8 (Q4K128) for DiT & Qwen3, Q8K128 for VAE (~0.80 GB, best speed/size/quality balance)
+    /// W4A8 (Q4K128) for DiT & Qwen3, Q8K128 for VAE (~1.01 GB)
     Q4Mixed,
     /// W4A8 (Q4K128) everywhere (~0.70 GB, smallest footprint)
     Q4,
-    /// Pure F32 (unquantized reference for accuracy comparison)
+    /// Lossless native precision: BF16 for DiT/Qwen3 (exact HF dtype) + F32 for norms & VAE (~2.5 GB, full FP32 compute)
+    Bf16,
+    /// Pure F32 (100% unquantized 32-bit floats everywhere, ~5.3 GB)
     F32,
 }
 
@@ -34,6 +36,7 @@ impl QuantMode {
             Self::Q8 => "q8",
             Self::Q4Mixed => "q4_mixed",
             Self::Q4 => "q4",
+            Self::Bf16 => "bf16",
             Self::F32 => "f32",
         }
     }
@@ -42,6 +45,7 @@ impl QuantMode {
         match self {
             Self::Q8 => TensorDType::Q8K128,
             Self::Q4Mixed | Self::Q4 => TensorDType::Q4K128,
+            Self::Bf16 => TensorDType::BF16,
             Self::F32 => TensorDType::F32,
         }
     }
@@ -50,6 +54,7 @@ impl QuantMode {
         match self {
             Self::Q8 => TensorDType::Q8K128,
             Self::Q4Mixed | Self::Q4 => TensorDType::Q4K128,
+            Self::Bf16 => TensorDType::BF16,
             Self::F32 => TensorDType::F32,
         }
     }
@@ -58,7 +63,8 @@ impl QuantMode {
         match self {
             Self::Q8 | Self::Q4Mixed => TensorDType::Q8K128,
             Self::Q4 => TensorDType::Q4K128,
-            Self::F32 => TensorDType::F32,
+            // Original HF VAE is F32; keep full F32 in both Bf16 and F32 lossless modes!
+            Self::Bf16 | Self::F32 => TensorDType::F32,
         }
     }
 }
@@ -128,6 +134,18 @@ fn write_linear(
         TensorDType::Q4K128 => {
             let packed = pack_q4k128(data, n, k);
             writer.add_raw(name, TensorDType::Q4K128, vec![n, k], &packed)
+        }
+        TensorDType::BF16 => {
+            let packed: Vec<u16> = data
+                .par_iter()
+                .map(|&v| bf16::from_f32(v).to_bits())
+                .collect();
+            writer.add_raw(
+                name,
+                TensorDType::BF16,
+                vec![n, k],
+                bytemuck::cast_slice(&packed),
+            )
         }
         TensorDType::F32 => writer.add_f32(name, vec![n, k], data),
         other => bail!("Unexpected linear dtype {:?}", other),
@@ -290,11 +308,26 @@ fn export_qwen3(
     quant_mode: QuantMode,
 ) -> Result<()> {
     let (emb_shape, emb) = load_tensor_f32(st, "model.embed_tokens.weight")?;
-    if matches!(quant_mode, QuantMode::F32) {
-        writer.add_f32("qwen3.embed_tokens", emb_shape, &emb)?;
-    } else {
-        let packed = pack_emb_q8(&emb, emb_shape[0], emb_shape[1]);
-        writer.add_raw("qwen3.embed_tokens", TensorDType::EmbQ8, emb_shape, &packed)?;
+    match quant_mode {
+        QuantMode::F32 => {
+            writer.add_f32("qwen3.embed_tokens", emb_shape, &emb)?;
+        }
+        QuantMode::Bf16 => {
+            let packed: Vec<u16> = emb
+                .par_iter()
+                .map(|&v| bf16::from_f32(v).to_bits())
+                .collect();
+            writer.add_raw(
+                "qwen3.embed_tokens",
+                TensorDType::BF16,
+                emb_shape,
+                bytemuck::cast_slice(&packed),
+            )?;
+        }
+        _ => {
+            let packed = pack_emb_q8(&emb, emb_shape[0], emb_shape[1]);
+            writer.add_raw("qwen3.embed_tokens", TensorDType::EmbQ8, emb_shape, &packed)?;
+        }
     }
 
     for l in 0..QWEN3_LAYERS {

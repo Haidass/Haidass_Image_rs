@@ -23,6 +23,8 @@ pub const Q4K128_BLOCK_BYTES: usize = 1024 + 64 + 64; // 1152 (64-byte aligned)
 pub enum TensorDType {
     /// Raw little-endian f32 tensor
     F32,
+    /// Raw little-endian bf16 tensor (u16 bits, 2 bytes/element — lossless native HF precision)
+    BF16,
     /// Packed VNNI Q8K128 linear/conv weight [N_pad/16, K_pad/128, 2176 bytes]
     Q8K128,
     /// Packed VNNI Q4K128 linear/conv weight [N_pad/16, K_pad/128, 1152 bytes]
@@ -408,6 +410,7 @@ fn element_count(shape: &[usize]) -> Option<usize> {
 fn tensor_byte_len(tensor: &TensorMeta) -> Option<usize> {
     match tensor.dtype {
         TensorDType::F32 => element_count(&tensor.shape)?.checked_mul(size_of::<f32>()),
+        TensorDType::BF16 => element_count(&tensor.shape)?.checked_mul(size_of::<u16>()),
         TensorDType::EmbQ8 => {
             let [rows, cols] = *tensor.shape.as_slice() else {
                 return None;

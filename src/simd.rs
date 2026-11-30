@@ -402,7 +402,7 @@ pub fn matmul_quant(
     matmul_packed(act, w, bias, out, true);
 }
 
-/// Convenience: quantize `a` and run quantized matmul, or run F32 matmul if weight is F32.
+/// Convenience: quantize `a` and run quantized matmul, or run F32/BF16 matmul for unquantized weights.
 pub fn linear(
     a: &[f32],
     m: usize,
@@ -411,12 +411,20 @@ pub fn linear(
     out: &mut [f32],
     scratch: &mut ActQuantBuf,
 ) {
-    if w.dtype == TensorDType::F32 {
-        let wf: &[f32] = bytemuck::cast_slice(w.data);
-        matmul_f32(a, m, w.k, wf, w.n, bias, out);
-    } else {
-        scratch.quantize(a, m, w.k);
-        matmul_quant(scratch, w, bias, out);
+    match w.dtype {
+        TensorDType::F32 => {
+            let wf: &[f32] = bytemuck::cast_slice(w.data);
+            matmul_f32(a, m, w.k, wf, w.n, bias, out);
+        }
+        TensorDType::BF16 => {
+            let wb: &[u16] = bytemuck::cast_slice(w.data);
+            matmul_bf16(a, m, w.k, wb, w.n, bias, out);
+        }
+        TensorDType::Q8K128 | TensorDType::Q4K128 => {
+            scratch.quantize(a, m, w.k);
+            matmul_quant(scratch, w, bias, out);
+        }
+        other => panic!("linear does not support {:?}", other),
     }
 }
 
@@ -1301,7 +1309,9 @@ unsafe fn store_tile_f32(
     }
 }
 
-/// Fast F32 matmul `out[M, N] = a[M, K] @ b[N, K]^T (+ bias)` for small/sensitive F32 layers.
+/// Fast F32 matmul `out[M, N] = a[M, K] @ b[N, K]^T (+ bias)`.
+/// Uses Apple Accelerate BLAS on macOS arm64, register-blocked 6x16 AVX2+FMA SGEMM on x86-64,
+/// and parallel `dot_f32` fallback elsewhere.
 pub fn matmul_f32(
     a: &[f32],
     m: usize,
@@ -1310,6 +1320,19 @@ pub fn matmul_f32(
     n: usize,
     bias: Option<&[f32]>,
     out: &mut [f32],
+) {
+    matmul_f32_impl(a, m, k, b, n, bias, out, true);
+}
+
+fn matmul_f32_impl(
+    a: &[f32],
+    m: usize,
+    k: usize,
+    b: &[f32],
+    n: usize,
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+    parallel: bool,
 ) {
     assert_eq!(m.checked_mul(k), Some(a.len()));
     assert_eq!(n.checked_mul(k), Some(b.len()));
@@ -1334,6 +1357,17 @@ pub fn matmul_f32(
         return;
     }
 
+    #[cfg(target_arch = "x86_64")]
+    if m >= 6
+        && n >= 16
+        && k >= 16
+        && std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("fma")
+    {
+        matmul_f32_avx2_blocked(a, m, k, b, n, bias, out, parallel);
+        return;
+    }
+
     let compute_row = |r: usize, orow: &mut [f32]| {
         let arow = &a[r * k..(r + 1) * k];
         for c in 0..n {
@@ -1346,13 +1380,514 @@ pub fn matmul_f32(
         }
     };
 
-    if m >= 16 && out.len().saturating_mul(k) >= 32768 {
+    if parallel && m >= 16 && out.len().saturating_mul(k) >= 32768 {
         out.par_chunks_mut(n)
             .enumerate()
             .for_each(|(r, orow)| compute_row(r, orow));
     } else {
         for r in 0..m {
             compute_row(r, &mut out[r * n..(r + 1) * n]);
+        }
+    }
+}
+
+/// Lossless BF16-weight -> FP32-compute matmul `out[M, N] = a[M, K] @ b_bf16[N, K]^T (+ bias)`.
+pub fn matmul_bf16(
+    a: &[f32],
+    m: usize,
+    k: usize,
+    b_bf16: &[u16],
+    n: usize,
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+) {
+    assert_eq!(m.checked_mul(k), Some(a.len()));
+    assert_eq!(n.checked_mul(k), Some(b_bf16.len()));
+    assert_eq!(m.checked_mul(n), Some(out.len()));
+    assert!(bias.is_none_or(|b| b.len() >= n));
+    if m == 0 || n == 0 {
+        return;
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    if m >= 6
+        && n >= 16
+        && k >= 16
+        && std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("fma")
+    {
+        matmul_bf16_avx2_blocked(a, m, k, b_bf16, n, bias, out);
+        return;
+    }
+
+    // Portable / Apple Silicon path: unpack N-panels of BF16 -> F32 and call matmul_f32
+    // (hits Apple Accelerate cblas_sgemm on macOS arm64!).
+    let nc = 256usize.min(n);
+    let mut b_panel = vec![0.0f32; nc * k];
+    let mut o_panel = vec![0.0f32; m * nc];
+    let mut n0 = 0;
+    while n0 < n {
+        let cur_n = (n - n0).min(nc);
+        let src = &b_bf16[n0 * k..(n0 + cur_n) * k];
+        let dst = &mut b_panel[..cur_n * k];
+        for (d, &bits) in dst.iter_mut().zip(src.iter()) {
+            *d = f32::from_bits((bits as u32) << 16);
+        }
+        let bias_slice = bias.map(|bi| &bi[n0..n0 + cur_n]);
+        matmul_f32_impl(a, m, k, dst, cur_n, bias_slice, &mut o_panel[..m * cur_n], true);
+        for r in 0..m {
+            out[r * n + n0..r * n + n0 + cur_n]
+                .copy_from_slice(&o_panel[r * cur_n..(r + 1) * cur_n]);
+        }
+        n0 += cur_n;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+const F32_KC: usize = 256;
+
+#[cfg(target_arch = "x86_64")]
+fn matmul_f32_avx2_blocked(
+    a: &[f32],
+    m: usize,
+    k: usize,
+    b: &[f32],
+    n: usize,
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+    parallel: bool,
+) {
+    let n_tiles = n.div_ceil(NR_TILE);
+    let mc = if m >= 1024 {
+        258
+    } else if m >= 256 {
+        126
+    } else {
+        m
+    };
+    let m_blocks = m.div_ceil(mc);
+    let total_tasks = m_blocks * n_tiles;
+
+    let a_addr = a.as_ptr() as usize;
+    let b_addr = b.as_ptr() as usize;
+    let o_addr = out.as_mut_ptr() as usize;
+    let bias_addr = bias.map(|bi| bi.as_ptr() as usize).unwrap_or(0);
+
+    let run_task = |task_id: usize| {
+        let mb = task_id / n_tiles;
+        let nt = task_id % n_tiles;
+        let m0 = mb * mc;
+        let m1 = (m0 + mc).min(m);
+        let n0 = nt * NR_TILE;
+        let n_valid = (n - n0).min(NR_TILE);
+
+        let a_ptr = a_addr as *const f32;
+        let b_ptr = b_addr as *const f32;
+        let o_ptr = o_addr as *mut f32;
+        let bias_ptr = if bias_addr != 0 {
+            Some(unsafe { (bias_addr as *const f32).add(n0) })
+        } else {
+            None
+        };
+
+        let mut b_pack = [0.0f32; F32_KC * NR_TILE];
+        let mut k0 = 0usize;
+        while k0 < k {
+            let kc = (k - k0).min(F32_KC);
+            let first_k = k0 == 0;
+            let last_k = k0 + kc == k;
+
+            // Pack B[n0..n0+n_valid, k0..k0+kc] into contiguous [kc, 16] L1 panel
+            unsafe {
+                for p in 0..kc {
+                    let dst = b_pack.as_mut_ptr().add(p * NR_TILE);
+                    for c in 0..n_valid {
+                        *dst.add(c) = *b_ptr.add((n0 + c) * k + k0 + p);
+                    }
+                    for c in n_valid..NR_TILE {
+                        *dst.add(c) = 0.0;
+                    }
+                }
+            }
+
+            let mut mr = m0;
+            while mr + 6 <= m1 {
+                unsafe {
+                    microkernel_f32_6x16_avx2(
+                        a_ptr.add(mr * k + k0),
+                        b_pack.as_ptr(),
+                        o_ptr.add(mr * n + n0),
+                        if last_k { bias_ptr } else { None },
+                        k,
+                        kc,
+                        n,
+                        n_valid,
+                        first_k,
+                    );
+                }
+                mr += 6;
+            }
+            let rem = m1 - mr;
+            if rem > 0 {
+                unsafe {
+                    microkernel_f32_remx16_avx2(
+                        a_ptr.add(mr * k + k0),
+                        b_pack.as_ptr(),
+                        o_ptr.add(mr * n + n0),
+                        if last_k { bias_ptr } else { None },
+                        rem,
+                        k,
+                        kc,
+                        n,
+                        n_valid,
+                        first_k,
+                    );
+                }
+            }
+            k0 += kc;
+        }
+    };
+
+    if parallel && total_tasks >= 8 && m.saturating_mul(n).saturating_mul(k) >= 65536 {
+        (0..total_tasks).into_par_iter().for_each(run_task);
+    } else {
+        for t in 0..total_tasks {
+            run_task(t);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn matmul_bf16_avx2_blocked(
+    a: &[f32],
+    m: usize,
+    k: usize,
+    b_bf16: &[u16],
+    n: usize,
+    bias: Option<&[f32]>,
+    out: &mut [f32],
+) {
+    let n_tiles = n.div_ceil(NR_TILE);
+    let mc = if m >= 1024 {
+        258
+    } else if m >= 256 {
+        126
+    } else {
+        m
+    };
+    let m_blocks = m.div_ceil(mc);
+    let total_tasks = m_blocks * n_tiles;
+
+    let a_addr = a.as_ptr() as usize;
+    let b_addr = b_bf16.as_ptr() as usize;
+    let o_addr = out.as_mut_ptr() as usize;
+    let bias_addr = bias.map(|bi| bi.as_ptr() as usize).unwrap_or(0);
+
+    let run_task = |task_id: usize| {
+        let mb = task_id / n_tiles;
+        let nt = task_id % n_tiles;
+        let m0 = mb * mc;
+        let m1 = (m0 + mc).min(m);
+        let n0 = nt * NR_TILE;
+        let n_valid = (n - n0).min(NR_TILE);
+
+        let a_ptr = a_addr as *const f32;
+        let b_ptr = b_addr as *const u16;
+        let o_ptr = o_addr as *mut f32;
+        let bias_ptr = if bias_addr != 0 {
+            Some(unsafe { (bias_addr as *const f32).add(n0) })
+        } else {
+            None
+        };
+
+        let mut b_pack = [0.0f32; F32_KC * NR_TILE];
+        let mut k0 = 0usize;
+        while k0 < k {
+            let kc = (k - k0).min(F32_KC);
+            let first_k = k0 == 0;
+            let last_k = k0 + kc == k;
+
+            // Unpack BF16 B[n0..n0+n_valid, k0..k0+kc] -> F32 L1 panel [kc, 16] once per MC rows!
+            unsafe {
+                for p in 0..kc {
+                    let dst = b_pack.as_mut_ptr().add(p * NR_TILE);
+                    for c in 0..n_valid {
+                        let bits = *b_ptr.add((n0 + c) * k + k0 + p);
+                        *dst.add(c) = f32::from_bits((bits as u32) << 16);
+                    }
+                    for c in n_valid..NR_TILE {
+                        *dst.add(c) = 0.0;
+                    }
+                }
+            }
+
+            let mut mr = m0;
+            while mr + 6 <= m1 {
+                unsafe {
+                    microkernel_f32_6x16_avx2(
+                        a_ptr.add(mr * k + k0),
+                        b_pack.as_ptr(),
+                        o_ptr.add(mr * n + n0),
+                        if last_k { bias_ptr } else { None },
+                        k,
+                        kc,
+                        n,
+                        n_valid,
+                        first_k,
+                    );
+                }
+                mr += 6;
+            }
+            let rem = m1 - mr;
+            if rem > 0 {
+                unsafe {
+                    microkernel_f32_remx16_avx2(
+                        a_ptr.add(mr * k + k0),
+                        b_pack.as_ptr(),
+                        o_ptr.add(mr * n + n0),
+                        if last_k { bias_ptr } else { None },
+                        rem,
+                        k,
+                        kc,
+                        n,
+                        n_valid,
+                        first_k,
+                    );
+                }
+            }
+            k0 += kc;
+        }
+    };
+
+    if total_tasks >= 8 && m.saturating_mul(n).saturating_mul(k) >= 65536 {
+        (0..total_tasks).into_par_iter().for_each(run_task);
+    } else {
+        for t in 0..total_tasks {
+            run_task(t);
+        }
+    }
+}
+
+/// Core 6x16 AVX2+FMA F32 microkernel: 12 YMM accumulators, zero spills in K-loop!
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn microkernel_f32_6x16_avx2(
+    a_ptr: *const f32,
+    b_pack: *const f32,
+    o_ptr: *mut f32,
+    bias_ptr: Option<*const f32>,
+    a_stride: usize,
+    kc: usize,
+    n_stride: usize,
+    n_valid: usize,
+    first_k: bool,
+) {
+    unsafe {
+        let (mut c00, mut c01, mut c10, mut c11, mut c20, mut c21, mut c30, mut c31, mut c40, mut c41, mut c50, mut c51);
+        if first_k {
+            c00 = _mm256_setzero_ps();
+            c01 = _mm256_setzero_ps();
+            c10 = _mm256_setzero_ps();
+            c11 = _mm256_setzero_ps();
+            c20 = _mm256_setzero_ps();
+            c21 = _mm256_setzero_ps();
+            c30 = _mm256_setzero_ps();
+            c31 = _mm256_setzero_ps();
+            c40 = _mm256_setzero_ps();
+            c41 = _mm256_setzero_ps();
+            c50 = _mm256_setzero_ps();
+            c51 = _mm256_setzero_ps();
+        } else if n_valid == NR_TILE {
+            c00 = _mm256_loadu_ps(o_ptr);
+            c01 = _mm256_loadu_ps(o_ptr.add(8));
+            c10 = _mm256_loadu_ps(o_ptr.add(n_stride));
+            c11 = _mm256_loadu_ps(o_ptr.add(n_stride + 8));
+            c20 = _mm256_loadu_ps(o_ptr.add(n_stride * 2));
+            c21 = _mm256_loadu_ps(o_ptr.add(n_stride * 2 + 8));
+            c30 = _mm256_loadu_ps(o_ptr.add(n_stride * 3));
+            c31 = _mm256_loadu_ps(o_ptr.add(n_stride * 3 + 8));
+            c40 = _mm256_loadu_ps(o_ptr.add(n_stride * 4));
+            c41 = _mm256_loadu_ps(o_ptr.add(n_stride * 4 + 8));
+            c50 = _mm256_loadu_ps(o_ptr.add(n_stride * 5));
+            c51 = _mm256_loadu_ps(o_ptr.add(n_stride * 5 + 8));
+        } else {
+            let mut tmp = [[0.0f32; 16]; 6];
+            for r in 0..6 {
+                std::ptr::copy_nonoverlapping(o_ptr.add(r * n_stride), tmp[r].as_mut_ptr(), n_valid);
+            }
+            c00 = _mm256_loadu_ps(tmp[0].as_ptr());
+            c01 = _mm256_loadu_ps(tmp[0].as_ptr().add(8));
+            c10 = _mm256_loadu_ps(tmp[1].as_ptr());
+            c11 = _mm256_loadu_ps(tmp[1].as_ptr().add(8));
+            c20 = _mm256_loadu_ps(tmp[2].as_ptr());
+            c21 = _mm256_loadu_ps(tmp[2].as_ptr().add(8));
+            c30 = _mm256_loadu_ps(tmp[3].as_ptr());
+            c31 = _mm256_loadu_ps(tmp[3].as_ptr().add(8));
+            c40 = _mm256_loadu_ps(tmp[4].as_ptr());
+            c41 = _mm256_loadu_ps(tmp[4].as_ptr().add(8));
+            c50 = _mm256_loadu_ps(tmp[5].as_ptr());
+            c51 = _mm256_loadu_ps(tmp[5].as_ptr().add(8));
+        }
+
+        let a0 = a_ptr;
+        let a1 = a_ptr.add(a_stride);
+        let a2 = a_ptr.add(a_stride * 2);
+        let a3 = a_ptr.add(a_stride * 3);
+        let a4 = a_ptr.add(a_stride * 4);
+        let a5 = a_ptr.add(a_stride * 5);
+
+        let mut bp = b_pack;
+        for p in 0..kc {
+            let b0 = _mm256_loadu_ps(bp);
+            let b1 = _mm256_loadu_ps(bp.add(8));
+            bp = bp.add(16);
+
+            let av0 = _mm256_broadcast_ss(&*a0.add(p));
+            c00 = _mm256_fmadd_ps(av0, b0, c00);
+            c01 = _mm256_fmadd_ps(av0, b1, c01);
+
+            let av1 = _mm256_broadcast_ss(&*a1.add(p));
+            c10 = _mm256_fmadd_ps(av1, b0, c10);
+            c11 = _mm256_fmadd_ps(av1, b1, c11);
+
+            let av2 = _mm256_broadcast_ss(&*a2.add(p));
+            c20 = _mm256_fmadd_ps(av2, b0, c20);
+            c21 = _mm256_fmadd_ps(av2, b1, c21);
+
+            let av3 = _mm256_broadcast_ss(&*a3.add(p));
+            c30 = _mm256_fmadd_ps(av3, b0, c30);
+            c31 = _mm256_fmadd_ps(av3, b1, c31);
+
+            let av4 = _mm256_broadcast_ss(&*a4.add(p));
+            c40 = _mm256_fmadd_ps(av4, b0, c40);
+            c41 = _mm256_fmadd_ps(av4, b1, c41);
+
+            let av5 = _mm256_broadcast_ss(&*a5.add(p));
+            c50 = _mm256_fmadd_ps(av5, b0, c50);
+            c51 = _mm256_fmadd_ps(av5, b1, c51);
+        }
+
+        if let Some(bi) = bias_ptr {
+            if n_valid == NR_TILE {
+                let b0 = _mm256_loadu_ps(bi);
+                let b1 = _mm256_loadu_ps(bi.add(8));
+                c00 = _mm256_add_ps(c00, b0);
+                c01 = _mm256_add_ps(c01, b1);
+                c10 = _mm256_add_ps(c10, b0);
+                c11 = _mm256_add_ps(c11, b1);
+                c20 = _mm256_add_ps(c20, b0);
+                c21 = _mm256_add_ps(c21, b1);
+                c30 = _mm256_add_ps(c30, b0);
+                c31 = _mm256_add_ps(c31, b1);
+                c40 = _mm256_add_ps(c40, b0);
+                c41 = _mm256_add_ps(c41, b1);
+                c50 = _mm256_add_ps(c50, b0);
+                c51 = _mm256_add_ps(c51, b1);
+            } else {
+                let mut btmp = [0.0f32; 16];
+                std::ptr::copy_nonoverlapping(bi, btmp.as_mut_ptr(), n_valid);
+                let b0 = _mm256_loadu_ps(btmp.as_ptr());
+                let b1 = _mm256_loadu_ps(btmp.as_ptr().add(8));
+                c00 = _mm256_add_ps(c00, b0);
+                c01 = _mm256_add_ps(c01, b1);
+                c10 = _mm256_add_ps(c10, b0);
+                c11 = _mm256_add_ps(c11, b1);
+                c20 = _mm256_add_ps(c20, b0);
+                c21 = _mm256_add_ps(c21, b1);
+                c30 = _mm256_add_ps(c30, b0);
+                c31 = _mm256_add_ps(c31, b1);
+                c40 = _mm256_add_ps(c40, b0);
+                c41 = _mm256_add_ps(c41, b1);
+                c50 = _mm256_add_ps(c50, b0);
+                c51 = _mm256_add_ps(c51, b1);
+            }
+        }
+
+        if n_valid == NR_TILE {
+            _mm256_storeu_ps(o_ptr, c00);
+            _mm256_storeu_ps(o_ptr.add(8), c01);
+            _mm256_storeu_ps(o_ptr.add(n_stride), c10);
+            _mm256_storeu_ps(o_ptr.add(n_stride + 8), c11);
+            _mm256_storeu_ps(o_ptr.add(n_stride * 2), c20);
+            _mm256_storeu_ps(o_ptr.add(n_stride * 2 + 8), c21);
+            _mm256_storeu_ps(o_ptr.add(n_stride * 3), c30);
+            _mm256_storeu_ps(o_ptr.add(n_stride * 3 + 8), c31);
+            _mm256_storeu_ps(o_ptr.add(n_stride * 4), c40);
+            _mm256_storeu_ps(o_ptr.add(n_stride * 4 + 8), c41);
+            _mm256_storeu_ps(o_ptr.add(n_stride * 5), c50);
+            _mm256_storeu_ps(o_ptr.add(n_stride * 5 + 8), c51);
+        } else {
+            let mut tmp = [[0.0f32; 16]; 6];
+            _mm256_storeu_ps(tmp[0].as_mut_ptr(), c00);
+            _mm256_storeu_ps(tmp[0].as_mut_ptr().add(8), c01);
+            _mm256_storeu_ps(tmp[1].as_mut_ptr(), c10);
+            _mm256_storeu_ps(tmp[1].as_mut_ptr().add(8), c11);
+            _mm256_storeu_ps(tmp[2].as_mut_ptr(), c20);
+            _mm256_storeu_ps(tmp[2].as_mut_ptr().add(8), c21);
+            _mm256_storeu_ps(tmp[3].as_mut_ptr(), c30);
+            _mm256_storeu_ps(tmp[3].as_mut_ptr().add(8), c31);
+            _mm256_storeu_ps(tmp[4].as_mut_ptr(), c40);
+            _mm256_storeu_ps(tmp[4].as_mut_ptr().add(8), c41);
+            _mm256_storeu_ps(tmp[5].as_mut_ptr(), c50);
+            _mm256_storeu_ps(tmp[5].as_mut_ptr().add(8), c51);
+            for r in 0..6 {
+                std::ptr::copy_nonoverlapping(tmp[r].as_ptr(), o_ptr.add(r * n_stride), n_valid);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn microkernel_f32_remx16_avx2(
+    a_ptr: *const f32,
+    b_pack: *const f32,
+    o_ptr: *mut f32,
+    bias_ptr: Option<*const f32>,
+    rem: usize,
+    a_stride: usize,
+    kc: usize,
+    n_stride: usize,
+    n_valid: usize,
+    first_k: bool,
+) {
+    unsafe {
+        for r in 0..rem {
+            let dst = o_ptr.add(r * n_stride);
+            let (mut c0, mut c1) = if first_k {
+                (_mm256_setzero_ps(), _mm256_setzero_ps())
+            } else if n_valid == NR_TILE {
+                (_mm256_loadu_ps(dst), _mm256_loadu_ps(dst.add(8)))
+            } else {
+                let mut tmp = [0.0f32; 16];
+                std::ptr::copy_nonoverlapping(dst, tmp.as_mut_ptr(), n_valid);
+                (_mm256_loadu_ps(tmp.as_ptr()), _mm256_loadu_ps(tmp.as_ptr().add(8)))
+            };
+            let ar = a_ptr.add(r * a_stride);
+            let mut bp = b_pack;
+            for p in 0..kc {
+                let av = _mm256_broadcast_ss(&*ar.add(p));
+                c0 = _mm256_fmadd_ps(av, _mm256_loadu_ps(bp), c0);
+                c1 = _mm256_fmadd_ps(av, _mm256_loadu_ps(bp.add(8)), c1);
+                bp = bp.add(16);
+            }
+            if let Some(bi) = bias_ptr {
+                let mut btmp = [0.0f32; 16];
+                std::ptr::copy_nonoverlapping(bi, btmp.as_mut_ptr(), n_valid);
+                c0 = _mm256_add_ps(c0, _mm256_loadu_ps(btmp.as_ptr()));
+                c1 = _mm256_add_ps(c1, _mm256_loadu_ps(btmp.as_ptr().add(8)));
+            }
+            if n_valid == NR_TILE {
+                _mm256_storeu_ps(dst, c0);
+                _mm256_storeu_ps(dst.add(8), c1);
+            } else {
+                let mut tmp = [0.0f32; 16];
+                _mm256_storeu_ps(tmp.as_mut_ptr(), c0);
+                _mm256_storeu_ps(tmp.as_mut_ptr().add(8), c1);
+                std::ptr::copy_nonoverlapping(tmp.as_ptr(), dst, n_valid);
+            }
         }
     }
 }
@@ -2350,6 +2885,41 @@ pub fn sdpa_qchunk(
     matmul_packed(&probs, v, None, out_chunk, false);
 }
 
+/// Exact unquantized FP32 SDPA for a chunk of `qm` queries (`[qm, head_dim]`) of ONE head.
+/// `k_full` is `[total_kv, head_dim]` and `v_t` is transposed `[head_dim, total_kv]`.
+/// Uses the single-threaded 6x16 AVX2+FMA SGEMM (or Apple Accelerate on macOS).
+pub fn sdpa_f32_qchunk(
+    q_chunk: &[f32],
+    qm: usize,
+    k_full: &[f32],
+    v_t: &[f32],
+    total_kv: usize,
+    head_dim: usize,
+    attn_scale: f32,
+    out_chunk: &mut [f32],
+) {
+    assert_eq!(q_chunk.len(), qm * head_dim);
+    assert_eq!(k_full.len(), total_kv * head_dim);
+    assert_eq!(v_t.len(), head_dim * total_kv);
+    assert_eq!(out_chunk.len(), qm * head_dim);
+    if qm == 0 || total_kv == 0 {
+        out_chunk.fill(0.0);
+        return;
+    }
+
+    let mut scores = vec![0.0f32; qm * total_kv];
+    matmul_f32_impl(q_chunk, qm, head_dim, k_full, total_kv, None, &mut scores, false);
+
+    for srow in scores.chunks_exact_mut(total_kv) {
+        for v in srow.iter_mut() {
+            *v *= attn_scale;
+        }
+        softmax_inplace(srow);
+    }
+
+    matmul_f32_impl(&scores, qm, total_kv, v_t, head_dim, None, out_chunk, false);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2431,5 +3001,110 @@ mod tests {
         };
         assert!(cos(&out8) > 0.9998, "Q8 cos={}", cos(&out8));
         assert!(cos(&out4) > 0.990, "Q4 cos={}", cos(&out4));
+    }
+
+    #[test]
+    fn test_f32_and_bf16_blocked_gemm_and_sdpa_f32() {
+        let mut rng = Rng::from_seed(321);
+        let (m, n, k) = (25, 37, 300);
+        let mut a = vec![0.0f32; m * k];
+        let mut b = vec![0.0f32; n * k];
+        let mut bias = vec![0.0f32; n];
+        rng.fill_randn(&mut a);
+        rng.fill_randn(&mut b);
+        rng.fill_randn(&mut bias);
+
+        // Naive scalar reference
+        let mut ref_out = vec![0.0f32; m * n];
+        for r in 0..m {
+            for c in 0..n {
+                let mut acc = bias[c];
+                for p in 0..k {
+                    acc += a[r * k + p] * b[c * k + p];
+                }
+                ref_out[r * n + c] = acc;
+            }
+        }
+
+        let mut f32_out = vec![0.0f32; m * n];
+        matmul_f32(&a, m, k, &b, n, Some(&bias), &mut f32_out);
+        let max_err_f32 = f32_out
+            .iter()
+            .zip(ref_out.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err_f32 < 1e-3, "matmul_f32 max_err={max_err_f32}");
+
+        let b_bf16: Vec<u16> = b.iter().map(|&v| half::bf16::from_f32(v).to_bits()).collect();
+        let mut bf16_out = vec![0.0f32; m * n];
+        matmul_bf16(&a, m, k, &b_bf16, n, Some(&bias), &mut bf16_out);
+        let mut ref_bf16 = vec![0.0f32; m * n];
+        let b_bf16_f32: Vec<f32> = b_bf16.iter().map(|&u| f32::from_bits((u as u32) << 16)).collect();
+        for r in 0..m {
+            for c in 0..n {
+                let mut acc = bias[c];
+                for p in 0..k {
+                    acc += a[r * k + p] * b_bf16_f32[c * k + p];
+                }
+                ref_bf16[r * n + c] = acc;
+            }
+        }
+        let max_err_bf16 = bf16_out
+            .iter()
+            .zip(ref_bf16.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err_bf16 < 1e-3, "matmul_bf16 max_err={max_err_bf16}");
+
+        // Exact FP32 SDPA check
+        let (qm, kv, hd) = (13, 37, 128);
+        let mut q = vec![0.0f32; qm * hd];
+        let mut kf = vec![0.0f32; kv * hd];
+        let mut vf = vec![0.0f32; kv * hd];
+        rng.fill_randn(&mut q);
+        rng.fill_randn(&mut kf);
+        rng.fill_randn(&mut vf);
+        let mut vt = vec![0.0f32; hd * kv];
+        for s in 0..kv {
+            for d in 0..hd {
+                vt[d * kv + s] = vf[s * hd + d];
+            }
+        }
+        let scale = 1.0 / (hd as f32).sqrt();
+        let mut sdpa_out = vec![0.0f32; qm * hd];
+        sdpa_f32_qchunk(&q, qm, &kf, &vt, kv, hd, scale, &mut sdpa_out);
+
+        let mut sdpa_ref = vec![0.0f32; qm * hd];
+        for qi in 0..qm {
+            let mut sc = vec![0.0f32; kv];
+            let mut mx = f32::NEG_INFINITY;
+            for s in 0..kv {
+                let mut d = 0.0f32;
+                for j in 0..hd {
+                    d += q[qi * hd + j] * kf[s * hd + j];
+                }
+                sc[s] = d * scale;
+                if sc[s] > mx {
+                    mx = sc[s];
+                }
+            }
+            let mut sm = 0.0f32;
+            for v in &mut sc {
+                *v = (*v - mx).exp();
+                sm += *v;
+            }
+            for s in 0..kv {
+                let w = sc[s] / sm;
+                for j in 0..hd {
+                    sdpa_ref[qi * hd + j] += w * vf[s * hd + j];
+                }
+            }
+        }
+        let max_err_sdpa = sdpa_out
+            .iter()
+            .zip(sdpa_ref.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err_sdpa < 1e-5, "sdpa_f32 max_err={max_err_sdpa}");
     }
 }

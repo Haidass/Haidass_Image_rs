@@ -86,6 +86,10 @@ struct Args {
     #[arg(long)]
     cfg_skip_below: Option<f32>,
 
+    /// Force exact unquantized FP32 attention (automatically enabled for f32/bf16 bundles)
+    #[arg(long, default_value_t = false)]
+    fp32_attention: bool,
+
     /// Output image resolution (square, must be multiple of 16; model trained at 512)
     #[arg(long, default_value_t = 512)]
     resolution: usize,
@@ -288,14 +292,16 @@ fn main() -> Result<()> {
     if let Some(cs) = args.cfg_skip_below {
         scfg.cfg_skip_below = cs;
     }
+    scfg.fp32_attention = args.fp32_attention || dit.is_unquantized();
 
     println!(
-        "Sampling: {}x{} | steps={} | cfg={} | sampler={:?} | cache_thresh={} | cfg_skip_below={}",
+        "Sampling: {}x{} | steps={} | cfg={} | sampler={:?} | attn={} | cache_thresh={} | cfg_skip_below={}",
         args.resolution,
         args.resolution,
         scfg.steps,
         scfg.cfg,
         scfg.sampler,
+        if scfg.fp32_attention { "fp32" } else { "q8" },
         scfg.cache_thresh,
         scfg.cfg_skip_below
     );

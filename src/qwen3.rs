@@ -101,6 +101,20 @@ impl<'a> Qwen3Encoder<'a> {
                         .copy_from_slice(&f_data[id * QWEN3_HIDDEN..(id + 1) * QWEN3_HIDDEN]);
                 }
             }
+            TensorDType::BF16 => {
+                let b_data: &[u16] = bytemuck::cast_slice(self.embed_bytes);
+                for (t, &tid) in token_ids.iter().enumerate() {
+                    let id = tid as usize;
+                    if id >= self.vocab_size {
+                        bail!("Token ID {id} >= vocab_size {}", self.vocab_size);
+                    }
+                    let src = &b_data[id * QWEN3_HIDDEN..(id + 1) * QWEN3_HIDDEN];
+                    let dst = &mut x[t * QWEN3_HIDDEN..(t + 1) * QWEN3_HIDDEN];
+                    for j in 0..QWEN3_HIDDEN {
+                        dst[j] = f32::from_bits((src[j] as u32) << 16);
+                    }
+                }
+            }
             other => bail!("Unsupported embedding dtype {:?}", other),
         }
         Ok(x)

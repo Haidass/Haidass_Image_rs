@@ -2,7 +2,16 @@
 
 Engine releases and model weights are distributed separately. The Engine CI
 builds and tests the executables without weights. Compatible HIMG0001 research
-bundles are available under the [`weights-v0.1.0` release](https://github.com/Haidass/Haidass_Image_rs/releases/tag/weights-v0.1.0).
+bundles are available under:
+
+- [`weights-v0.2.0`](https://github.com/Haidass/Haidass_Image_rs/releases/tag/weights-v0.2.0):
+  lossless native **BF16** bundles (`haidass-bf16.himg` split into two `< 2 GiB`
+  ZIP parts + `haidass-bf16-writing.zip`), requiring `engine-v0.3.0` or newer.
+  Matches original PyTorch FP32 outputs bit-for-bit (`PSNR = inf`, `MAE = 0.00`)
+  because DiT and Qwen3-0.6B weights are natively BF16 while all norm remainders
+  and VAE weights remain FP32, with exact FP32 attention.
+- [`weights-v0.1.0`](https://github.com/Haidass/Haidass_Image_rs/releases/tag/weights-v0.1.0):
+  quantized **Q8** and **Q4-Mixed** bundles for faster CPU inference.
 
 ## Source revisions used for conversion
 
