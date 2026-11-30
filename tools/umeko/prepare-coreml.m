@@ -44,12 +44,42 @@ static BOOL writeTensor(NSData *model, NSDictionary *tensor, uint8_t *dest, uint
     NSString *dtype = tensor[@"dtype"];
     NSUInteger n = [shape.firstObject unsignedIntegerValue];
     if ([dtype isEqualToString:@"F32"]) {
-        if (shape.count != 1 || n != 128 || length != n * 2 || count != n * 4) {
+        NSUInteger total = 0;
+        if (shape.count == 1 && n == 128) {
+            total = n;
+        } else if (shape.count == 2) {
+            NSUInteger k = [shape[1] unsignedIntegerValue];
+            if (n > 0 && k > 0 && n <= 6912 && k <= 3456) {
+                total = n * k;
+            }
+        }
+        if (total == 0 || length != total * 2 || count != total * 4) {
             return NO;
         }
         const float *values = (const float *)data;
-        for (NSUInteger i = 0; i < n; i++) {
+        for (NSUInteger i = 0; i < total; i++) {
             out[i] = (__fp16)values[i];
+        }
+        return YES;
+    }
+    if ([dtype isEqualToString:@"BF16"]) {
+        if (shape.count != 2) {
+            return NO;
+        }
+        NSUInteger k = [shape[1] unsignedIntegerValue];
+        if (n == 0 || k == 0 || n > 6912 || k > 3456) {
+            return NO;
+        }
+        NSUInteger total = n * k;
+        if (length != total * 2 || count != total * 2) {
+            return NO;
+        }
+        const uint16_t *values = (const uint16_t *)data;
+        for (NSUInteger i = 0; i < total; i++) {
+            uint32_t bits = ((uint32_t)values[i]) << 16;
+            float value;
+            memcpy(&value, &bits, sizeof(value));
+            out[i] = (__fp16)value;
         }
         return YES;
     }

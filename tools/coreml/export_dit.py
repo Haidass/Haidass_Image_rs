@@ -49,6 +49,11 @@ class Himg:
             if length != 4 * int(np.prod(shape)):
                 raise ValueError(f"Invalid F32 payload for {name}")
             weight = np.frombuffer(raw, "<f4").reshape(shape)
+        elif item["dtype"] == "BF16":
+            if length != 2 * int(np.prod(shape)):
+                raise ValueError(f"Invalid BF16 payload for {name}")
+            u32 = np.frombuffer(raw, "<u2").astype(np.uint32) << 16
+            weight = u32.view("<f4").reshape(shape)
         elif item["dtype"] in ("Q8K128", "Q4K128") and len(shape) == 2:
             n, k = shape
             tiles = (n + 15) // 16

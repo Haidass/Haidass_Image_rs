@@ -111,6 +111,10 @@ jobs:
           if ($env:ENGINE_FEATURES -eq 'coreml') {
             New-Item -ItemType Directory -Path "staging/$stem/tools/coreml" -Force | Out-Null
             Copy-Item -LiteralPath 'tools/coreml/export_dit.py', 'tools/coreml/plan.py' -Destination "staging/$stem/tools/coreml"
+            xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=15.0 -O3 -fobjc-arc `
+              tools/umeko/prepare-coreml.m -framework Foundation -framework CoreML `
+              -o "staging/$stem/tools/coreml/prepare-coreml"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }
           foreach ($notice in @('LICENSE', 'LICENSE.md', 'LICENSE.txt', 'NOTICE', 'NOTICE.md', 'NOTICE.txt')) {
             if (Test-Path -LiteralPath $notice -PathType Leaf) {

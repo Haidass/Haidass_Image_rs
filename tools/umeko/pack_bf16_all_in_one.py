@@ -392,7 +392,35 @@ from .weights import ASSETS, PACKAGE, Weights
 MODEL = "haidass-image-bf16"
 PRESETS = {"fast": "fast", "balanced": "balanced", "quality": "quality",
            "low": "fast", "medium": "balanced", "high": "quality"}
+QUOTES = re.compile(
+    '"([^"\\n]+)"|\u201c([^\u201d\\n]+)\u201d|\u300c([^\u300d\\n]+)\u300d|'
+    "\u300e([^\u300f\\n]+)\u300f|'([^'\\n]+)'|\u2018([^\u2019\\n]+)\u2019"
+)
 MAX_PNG = 32 * 1024 * 1024
+
+
+def _writing_prompt(prompt):
+    """Match the Rust engine's writing-LoRA routing, including word apostrophes."""
+    def word(char):
+        return char.isalnum() or char == "_"
+
+    for match in QUOTES.finditer(prompt):
+        start, end = match.span()
+        text = match[0]
+        if text[0] == "'" and (
+            (start and word(prompt[start - 1])) or (end < len(prompt) and word(prompt[end]))
+        ):
+            continue
+        if text[1:-1].strip():
+            return True
+    return False
+
+
+def _supports_coreml(resolution):
+    if "coreml" not in ASSETS or resolution != 512 or _target() != "macos-arm64":
+        return False
+    major = platform.mac_ver()[0].partition(".")[0]
+    return major.isdigit() and int(major) >= 15
 
 
 def _target():
@@ -421,10 +449,44 @@ class HaidassBf16Provider(Provider):
         super().__init__(context)
         self.weights = Weights(context, self.check_cancelled)
         self.generation_lock = threading.Lock()
+        self._compiled_dit = None
 
     def check_cancelled(self):
         if self.context.cancelled.is_set() or self.context.request_cancelled.is_set():
             raise ProviderError("操作已取消 / Operation cancelled")
+
+    def prepare_coreml(self, prompt):
+        writing = _writing_prompt(prompt)
+        weight = self.weights.path(ASSETS["weights"][int(writing)])
+        prefix = "dit_writing" if writing else "dit"
+        config = ASSETS["coreml"]
+        assets = PACKAGE / "coreml"
+        cache = self.context.state_dir / config["cache"]
+        compiled = cache / prefix
+        if (compiled / "manifest.json").is_file():
+            return compiled
+
+        helper = assets / "prepare-coreml"
+        if hashlib.sha256(helper.read_bytes()).hexdigest() != config["helperSha256"]:
+            raise OSError("Core ML helper checksum does not match the Provider")
+        cache.mkdir(parents=True, exist_ok=True)
+        self.weights.status(
+            "正在离线编译 BF16 Core ML 模型（首次使用）",
+            "Compiling the BF16 Core ML model locally for first use",
+        )
+        with tempfile.TemporaryDirectory(prefix=".compile-", dir=cache) as workspace:
+            temporary = Path(workspace)
+            executable = temporary / helper.name
+            shutil.copyfile(helper, executable)
+            executable.chmod(0o700)
+            output = temporary / "model"
+            args = [str(executable), str(assets / "templates"), str(weight), prefix, str(output)]
+            if self._run_process(args) or not (output / "manifest.json").is_file():
+                raise OSError("Core ML preparation failed")
+            if compiled.exists():
+                compiled.rename(temporary / "previous")
+            output.rename(compiled)
+        return compiled
 
     def engine(self):
         platform_dir = _target()
@@ -491,25 +553,53 @@ class HaidassBf16Provider(Provider):
             self.generation_lock.release()
 
     def render(self, prompt, resolution, preset, threads, count):
-        engine = self.engine()
-        main, writing = (self.weights.path(asset) for asset in ASSETS["weights"])
-        args = [str(engine), "--model", str(main), "--writing-model", str(writing),
-                "--resolution", str(resolution), "--preset", preset]
-        if threads:
-            args.extend(["--threads", str(threads)])
-        images = []
-        with tempfile.TemporaryDirectory(prefix="generate-", dir=self.context.state_dir) as folder:
-            for number in range(count):
-                self.check_cancelled()
-                output = Path(folder) / f"image-{number}.png"
-                command = [*args, "--output", str(output), "--seed", str(secrets.randbits(63)), "--", prompt]
-                code = self.run_engine(command)
-                if code or not output.is_file() or not 0 < output.stat().st_size <= MAX_PNG:
-                    raise ProviderError(f"Haidass 引擎生成失败（退出码 {code}） / Haidass generation failed (exit {code})")
-                images.append({"data": output.read_bytes(), "mimeType": "image/png"})
-        return images
+        backend = self.context.config.get("backend", "auto")
+        if backend not in ("auto", "cpu"):
+            raise ProviderError("后端选项为 auto 或 cpu / Set backend to auto or cpu")
+        if backend == "auto" and _supports_coreml(resolution):
+            try:
+                self._compiled_dit = self.prepare_coreml(prompt)
+            except OSError:
+                self.weights.status(
+                    "Core ML 准备失败，改用全精度 CPU",
+                    "Core ML preparation failed; falling back to full-precision CPU",
+                )
+        try:
+            engine = self.engine()
+            main, writing = (self.weights.path(asset) for asset in ASSETS["weights"])
+            args = [str(engine), "--model", str(main), "--writing-model", str(writing),
+                    "--resolution", str(resolution), "--preset", preset]
+            if threads:
+                args.extend(["--threads", str(threads)])
+            images = []
+            with tempfile.TemporaryDirectory(prefix="generate-", dir=self.context.state_dir) as folder:
+                for number in range(count):
+                    self.check_cancelled()
+                    output = Path(folder) / f"image-{number}.png"
+                    command = [*args, "--output", str(output), "--seed", str(secrets.randbits(63)), "--", prompt]
+                    code = self.run_engine(command)
+                    if code or not output.is_file() or not 0 < output.stat().st_size <= MAX_PNG:
+                        raise ProviderError(f"Haidass 引擎生成失败（退出码 {code}） / Haidass generation failed (exit {code})")
+                    images.append({"data": output.read_bytes(), "mimeType": "image/png"})
+            return images
+        finally:
+            self._compiled_dit = None
 
     def run_engine(self, command):
+        if self._compiled_dit is not None:
+            prompt_index = command.index("--")
+            options = ["--coreml-dit", str(self._compiled_dit)]
+            code = self._run_process(command[:prompt_index] + options + command[prompt_index:])
+            if code == 0:
+                return code
+            self.weights.status(
+                "Core ML 运行失败，改用全精度 CPU",
+                "Core ML inference failed; falling back to full-precision CPU",
+            )
+            self._compiled_dit = None
+        return self._run_process(command)
+
+    def _run_process(self, command):
         flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                               stderr=subprocess.DEVNULL, creationflags=flags) as process:
@@ -533,8 +623,7 @@ def create_provider(context):
 '''
 
 
-def engine_files(path: Path, binary: str):
-    wanted = {binary, "BUILD-INFO.txt"}
+def engine_files(path: Path, wanted: set[str]):
     if path.suffix == ".zip":
         with zipfile.ZipFile(path) as archive:
             return {
@@ -550,6 +639,21 @@ def engine_files(path: Path, binary: str):
         }
 
 
+def zip_write_bytes(
+    archive: zipfile.ZipFile,
+    arcname: str,
+    data: bytes,
+    *,
+    executable: bool = False,
+    compress_type: int = zipfile.ZIP_DEFLATED,
+):
+    info = zipfile.ZipInfo(arcname)
+    info.create_system = 3  # Unix permissions preserved on macOS/Linux
+    info.external_attr = ((0o100755 if executable else 0o100644) << 16)
+    info.compress_type = compress_type
+    archive.writestr(info, data, compress_type=compress_type)
+
+
 def pack_all_in_one(args):
     out_dir: Path = args.output
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -558,18 +662,34 @@ def pack_all_in_one(args):
     version: str = args.version
     engine_tag = f"engine-v{version}"
     weights_tag = args.weights_release
+    has_coreml = bool(args.coreml_templates and args.coreml_helper)
+    if bool(args.coreml_templates) != bool(args.coreml_helper):
+        raise ValueError("--coreml-templates and --coreml-helper must be supplied together")
 
     w_manifest = json.loads((weights_dir / "weights-manifest.json").read_text(encoding="utf-8"))
 
     engine_specs = {
-        "macos-arm64": (f"haidass-image-rs-v{version}-aarch64-apple-darwin.tar.gz", "haidass-infer"),
-        "linux-x86_64": (f"haidass-image-rs-v{version}-x86_64-unknown-linux-gnu.tar.gz", "haidass-infer"),
-        "windows-x86_64": (f"haidass-image-rs-v{version}-x86_64-pc-windows-msvc.zip", "haidass-infer.exe"),
+        "macos-arm64": (
+            f"haidass-image-rs-v{version}-aarch64-apple-darwin.tar.gz",
+            "haidass-infer",
+            ("haidass-infer", "haidass-convert", "haidass-bench", "BUILD-INFO.txt"),
+        ),
+        "linux-x86_64": (
+            f"haidass-image-rs-v{version}-x86_64-unknown-linux-gnu.tar.gz",
+            "haidass-infer",
+            ("haidass-infer", "haidass-convert", "haidass-bench", "BUILD-INFO.txt"),
+        ),
+        "windows-x86_64": (
+            f"haidass-image-rs-v{version}-x86_64-pc-windows-msvc.zip",
+            "haidass-infer.exe",
+            ("haidass-infer.exe", "haidass-convert.exe", "haidass-bench.exe", "BUILD-INFO.txt"),
+        ),
     }
 
     provider_zip = out_dir / "haidass-image-bf16-umeko-provider-latest.zip"
     engines_meta = {}
     engines_sources = {}
+    standalone_engine_files: list[tuple[str, bytes, bool]] = []
     revision = None
 
     with tempfile.TemporaryDirectory(prefix="bf16-provider-") as work:
@@ -577,10 +697,10 @@ def pack_all_in_one(args):
         (folder / "scripts").mkdir(parents=True)
         (folder / "notices").mkdir(parents=True)
 
-        for plat, (arch_name, bin_name) in engine_specs.items():
+        for plat, (arch_name, bin_name, wanted_list) in engine_specs.items():
             arch_path = engines_dir / arch_name
             arch_sha = sha256_file(arch_path)
-            files = engine_files(arch_path, bin_name)
+            files = engine_files(arch_path, set(wanted_list))
             pdir = folder / "engines" / plat
             pdir.mkdir(parents=True)
             bin_path = pdir / bin_name
@@ -588,6 +708,9 @@ def pack_all_in_one(args):
             bin_path.chmod(0o755)
             info = files["BUILD-INFO.txt"]
             (folder / "notices" / f"BUILD-INFO-{plat}.txt").write_bytes(info)
+            for fname in wanted_list:
+                is_exec = (plat != "windows-x86_64") and fname.startswith("haidass-")
+                standalone_engine_files.append((f"engines/{plat}/{fname}", files[fname], is_exec))
             sha = next(
                 line.removeprefix("Source revision: ").strip()
                 for line in info.decode().splitlines()
@@ -614,6 +737,15 @@ def pack_all_in_one(args):
             "weights": w_manifest["assets"],
             "engines": engines_meta,
         }
+        if has_coreml:
+            shutil.copytree(args.coreml_templates, folder / "coreml" / "templates")
+            helper_dst = folder / "coreml" / "prepare-coreml"
+            shutil.copyfile(args.coreml_helper, helper_dst)
+            helper_dst.chmod(0o755)
+            assets["coreml"] = {
+                "cache": "coreml-512-256-bf16-v1",
+                "helperSha256": sha256_file(helper_dst),
+            }
         write_json(folder / "assets.json", assets)
         write_json(
             folder / "manifest.json",
@@ -622,7 +754,12 @@ def pack_all_in_one(args):
                 "id": "haidass-image-bf16",
                 "version": version,
                 "name": "Haidass Image BF16 (Full Precision)",
-                "description": "Lossless full-precision BF16+FP32 local CPU image generation (exact match to original PyTorch FP32).",
+                "description": (
+                    "Lossless BF16+FP32 image generation. Auto Core ML on macOS 15+ Apple Silicon at 512x512 "
+                    "(or switch backend to cpu for exact FP32-attention parity); native CPU on Windows and Linux."
+                    if has_coreml
+                    else "Lossless full-precision BF16+FP32 local CPU image generation (exact match to original PyTorch FP32)."
+                ),
                 "entrypoint": "scripts/provider.py:create_provider",
                 "generationCapabilities": ["image"],
                 "auth": {
@@ -637,7 +774,7 @@ def pack_all_in_one(args):
                 },
             },
         )
-        write_json(folder / "config.json", {"preset": "quality", "threads": 0})
+        write_json(folder / "config.json", {"preset": "quality", "threads": 0, "backend": "auto"})
         write_json(
             folder / "config.schema.json",
             {
@@ -645,6 +782,7 @@ def pack_all_in_one(args):
                 "properties": {
                     "preset": {"type": "string", "enum": ["fast", "balanced", "quality"]},
                     "threads": {"type": "integer"},
+                    "backend": {"type": "string", "enum": ["auto", "cpu"]},
                 },
                 "additionalProperties": False,
             },
@@ -652,16 +790,23 @@ def pack_all_in_one(args):
         (folder / "requirements.txt").write_text("", encoding="utf-8")
         (folder / "scripts" / "provider.py").write_text(BF16_PROVIDER_PY, encoding="utf-8")
         (folder / "scripts" / "weights.py").write_text(BF16_WEIGHTS_PY, encoding="utf-8")
+        coreml_note = (
+            "\n## macOS 15+ Apple Silicon Core ML 加速\n\n"
+            "默认配置 `backend: auto`：在 macOS 15+ Apple Silicon 上生成 512×512 图像时，首次请求会自动从 BF16 权重离线编译并缓存 Core ML DiT（普通生图与写字 LoRA 各自缓存）。"
+            "如需在 Mac 上强制使用纯 CPU BF16+FP32 逐像素一致模式，可将配置中的 `backend` 改为 `cpu`。\n"
+            if has_coreml
+            else ""
+        )
         (folder / "PROVIDER.md").write_text(
             f"""# Haidass Image BF16 (Full Precision) · Umeko Desktop
 
-在 macOS Apple Silicon（arm64）、Windows 和 Linux x86-64 上以**原生无损全精度**（BF16 权重 + FP32 Norm/VAE + 纯 FP32 注意力，与原版 PyTorch FP32 逐像素一致）生成 PNG，无需 API Key。
+在 macOS Apple Silicon（arm64）、Windows 和 Linux x86-64 上使用**原生无损 BF16 权重**（FP32 Norm/VAE + 纯 FP32 注意力，CPU 与原版 PyTorch FP32 逐像素一致）离线生成 PNG，无需 API Key。
 
 1. 打开「设置 → 账号与供应商 → 多模态模型选项 → 图像生成 → 添加供应商」，导入此 ZIP。
 2. 点击「登录并刷新模型」，填好本地权重 ZIP 目录（或留空，按提示下载 3 个官方 ZIP 到目标目录，无需解压）。
 3. 将 `haidass-image-bf16` 设为图像生成默认模型。质量默认 `quality`（严格 50 步原版效果），也可切到 `balanced`（28 步提速约 3×，保持原版构图和锐利细节）。
-4. 建议预留至少 10 GB 磁盘空间用于存放与合并解包权重。
-
+4. 建议预留至少 12 GB 磁盘空间用于存放、合并解包权重及（macOS 可选）Core ML 缓存。
+{coreml_note}
 [官方引擎 ({engine_tag})]({RELEASES}/tag/{engine_tag}) · [官方无损权重 ({weights_tag})]({RELEASES}/tag/{weights_tag})
 """,
             encoding="utf-8",
@@ -673,14 +818,17 @@ def pack_all_in_one(args):
             shutil.copyfile(ROOT / "licenses" / lic, folder / "notices" / lic)
 
         files = sorted(p for p in folder.rglob("*") if p.is_file())
-        if sum(p.stat().st_size for p in files) > PROVIDER_LIMIT:
-            raise ValueError("Provider ZIP exceeds Umeko's 20 MiB expanded package limit")
+        expanded = sum(p.stat().st_size for p in files)
+        if expanded > PROVIDER_LIMIT:
+            raise ValueError(f"Provider ZIP exceeds Umeko's 20 MiB expanded package limit: {expanded}")
         with zipfile.ZipFile(provider_zip, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
             for f in files:
-                z.write(f, f.relative_to(folder).as_posix())
+                rel = f.relative_to(folder).as_posix()
+                is_exec = rel.startswith("engines/macos-arm64/") or rel.startswith("engines/linux-x86_64/") or rel == "coreml/prepare-coreml"
+                zip_write_bytes(z, rel, f.read_bytes(), executable=is_exec, compress_type=zipfile.ZIP_DEFLATED)
 
     provider_sha = write_sha256_sidecar(provider_zip)
-    print(f"Built Provider: {provider_zip.name} ({provider_zip.stat().st_size} bytes)", flush=True)
+    print(f"Built Provider: {provider_zip.name} ({provider_zip.stat().st_size} bytes, expanded {expanded} bytes, coreml={has_coreml})", flush=True)
 
     # Collect weight archives & checksums
     weight_archives = [
@@ -690,23 +838,37 @@ def pack_all_in_one(args):
     ]
     weight_shas = {p.name: sha256_file(p) for p in weight_archives}
 
-    agents_md = f"""# 安装 Umeko Desktop 离线无损全精度生图（BF16）
+    coreml_agents_note = (
+        "在 macOS 15 或更新版本的 Apple Silicon Mac 上，512×512 生图默认（`backend: auto`）会自动离线编译并使用 Core ML DiT 加速（可随时切到 `backend: cpu` 使用纯 CPU 逐像素一致模式）。"
+        "Windows、Linux、其他分辨率和较早版本的 macOS 自动使用原生全精度 CPU 引擎。\n\n"
+        if has_coreml
+        else ""
+    )
+    agents_md = f"""# 安装 Umeko Desktop 离线无损全精度生图（BF16 · 独立版）
 
-本离线包包含 Haidass Image BF16 Provider `{version}`、三平台 `{engine_tag}` 原生 CPU 引擎（Windows x64 / Linux x64 / macOS Apple Silicon）及原生无损 BF16 全套权重（主权重分片 1/2 + 写字 LoRA 权重）。
+本离线包为 **BF16 原版无损全精度独立整合包**（与 Q8 量化包互相独立），开箱包含：
+- `provider/{provider_zip.name}`：Haidass Image BF16 Umeko Provider `{version}`（内嵌三平台 `{engine_tag}` 引擎{'与 macOS 15+ Core ML 离线编译支持' if has_coreml else ''}）
+- `engines/`：三平台独立命令行推理/转换引擎（Windows x64 / Linux x64 / macOS Apple Silicon，可脱离 Umeko 直接运行）
+- `weights/`：原生无损 BF16 全套权重（主权重分片 1/2 + 写字 LoRA 权重）
 
-与原版 PyTorch FP32 逐像素一致（`PSNR = inf`, `MAE = 0.00`），且在 CPU 上较 PyTorch 更快。
+CPU 推理采用原生 BF16 权重 + FP32 Norm/VAE + 纯 FP32 注意力，与原版 PyTorch FP32 逐像素一致（`PSNR = inf`, `MAE = 0.00`）。
 
-## 安装与验证
+{coreml_agents_note}## 方式一：Umeko Desktop 离线安装
 
-1. 将下载的离线包（单包 `umeko-image-gen-bf16.zip`，或 GitHub Release 拆分三包 `umeko-image-gen-bf16-part1.zip`、`part2.zip`、`part3-writing.zip`）全部解压到**同一个本地目录**，确保目录下包含 `provider/` 和 `weights/`（`weights/` 内保留 3 个官方 ZIP 不要解压）。建议预留至少 10 GB 磁盘空间。
+1. 将下载的离线包（单包 `umeko-image-gen-bf16.zip`，或 GitHub Release 拆分三包 `umeko-image-gen-bf16-part1.zip`、`part2.zip`、`part3-writing.zip`）全部解压到**同一个本地目录**，确保目录下包含 `engines/`、`provider/` 和 `weights/`（`weights/` 内保留 3 个官方 ZIP 不要解压）。建议预留至少 12 GB 磁盘空间。
 2. 在 Umeko 打开「设置 → 账号与供应商 → 多模态模型选项 → 图像生成 → 添加供应商」，导入 `provider/{provider_zip.name}`。
 3. 把「本地权重 ZIP 目录」设为解压后 `weights/` 的绝对路径。点击「登录并刷新模型」，将 `haidass-image-bf16` 选为默认生图模型。
-4. 用 `image_gen` 生成一张 512×512 PNG。首次请求会在本地自动校验并合并解包 `haidass-bf16.himg` 和 `haidass-bf16-writing.himg`。
-5. 可在模型配置中切换质量预设：`quality`（默认，严格 50 步原版无损）或 `balanced`（28 步，速度提升 ~3× 且保持原版构图和细节）。
+4. 用 `image_gen` 生成一张 512×512 PNG。首次请求会在本地自动校验并合并解包 `haidass-bf16.himg` 和 `haidass-bf16-writing.himg`{'（macOS 15+ 同时缓存 Core ML 模型）' if has_coreml else ''}。
+5. 可在模型配置中切换质量预设：`quality`（默认，严格 50 步原版无损）或 `balanced`（28 步，提速约 3×）。
+
+## 方式二：直接使用 `engines/` 独立命令行推理
+
+解压 `weights/haidass-bf16-part1.zip`、`part2.zip` 并拼接为 `haidass-bf16.himg`（详见 `weights-v0.2.0` 说明），然后直接调用对应平台的 `engines/<platform>/haidass-infer` 即可生成图像。
 """
 
     manifests = {
         f"provider/{provider_zip.name}": provider_sha,
+        **{arc: hashlib.sha256(data).hexdigest() for arc, data, _ in standalone_engine_files},
         **{f"weights/{name}": sha for name, sha in weight_shas.items()},
     }
     sha_txt = "".join(f"{sha}  {name}\n" for name, sha in sorted(manifests.items()))
@@ -714,6 +876,7 @@ def pack_all_in_one(args):
         {
             "providerVersion": version,
             "quant": "bf16",
+            "coremlIncluded": has_coreml,
             "engineCommit": revision,
             "engineRelease": engine_tag,
             "engines": engines_sources,
@@ -736,15 +899,17 @@ def pack_all_in_one(args):
 
     print("Building 3-part GitHub-compatible All-in-One ZIPs...", flush=True)
     with zipfile.ZipFile(aio_p1, "w", zipfile.ZIP_STORED, allowZip64=True) as z:
-        z.writestr("AGENTS.md", agents_md)
-        z.writestr("SHA256SUMS.txt", sha_txt)
-        z.writestr("SOURCES.json", sources_json)
-        z.write(provider_zip, f"provider/{provider_zip.name}")
-        z.write(weights_dir / "haidass-bf16-part1.zip", "weights/haidass-bf16-part1.zip")
+        zip_write_bytes(z, "AGENTS.md", agents_md.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
+        zip_write_bytes(z, "SHA256SUMS.txt", sha_txt.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
+        zip_write_bytes(z, "SOURCES.json", sources_json.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
+        z.write(provider_zip, f"provider/{provider_zip.name}", compress_type=zipfile.ZIP_STORED)
+        for arc, data, is_exec in standalone_engine_files:
+            zip_write_bytes(z, arc, data, executable=is_exec, compress_type=zipfile.ZIP_DEFLATED)
+        z.write(weights_dir / "haidass-bf16-part1.zip", "weights/haidass-bf16-part1.zip", compress_type=zipfile.ZIP_STORED)
     with zipfile.ZipFile(aio_p2, "w", zipfile.ZIP_STORED, allowZip64=True) as z:
-        z.write(weights_dir / "haidass-bf16-part2.zip", "weights/haidass-bf16-part2.zip")
+        z.write(weights_dir / "haidass-bf16-part2.zip", "weights/haidass-bf16-part2.zip", compress_type=zipfile.ZIP_STORED)
     with zipfile.ZipFile(aio_p3, "w", zipfile.ZIP_STORED, allowZip64=True) as z:
-        z.write(weights_dir / "haidass-bf16-writing.zip", "weights/haidass-bf16-writing.zip")
+        z.write(weights_dir / "haidass-bf16-writing.zip", "weights/haidass-bf16-writing.zip", compress_type=zipfile.ZIP_STORED)
 
     for p in (aio_p1, aio_p2, aio_p3):
         if p.stat().st_size >= ASSET_LIMIT:
@@ -757,12 +922,14 @@ def pack_all_in_one(args):
         single = out_dir / "umeko-image-gen-bf16.zip"
         print("Building single-file local All-in-One ZIP...", flush=True)
         with zipfile.ZipFile(single, "w", zipfile.ZIP_STORED, allowZip64=True) as z:
-            z.writestr("AGENTS.md", agents_md)
-            z.writestr("SHA256SUMS.txt", sha_txt)
-            z.writestr("SOURCES.json", sources_json)
-            z.write(provider_zip, f"provider/{provider_zip.name}")
+            zip_write_bytes(z, "AGENTS.md", agents_md.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
+            zip_write_bytes(z, "SHA256SUMS.txt", sha_txt.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
+            zip_write_bytes(z, "SOURCES.json", sources_json.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
+            z.write(provider_zip, f"provider/{provider_zip.name}", compress_type=zipfile.ZIP_STORED)
+            for arc, data, is_exec in standalone_engine_files:
+                zip_write_bytes(z, arc, data, executable=is_exec, compress_type=zipfile.ZIP_DEFLATED)
             for wp in weight_archives:
-                z.write(wp, f"weights/{wp.name}")
+                z.write(wp, f"weights/{wp.name}", compress_type=zipfile.ZIP_STORED)
         write_sha256_sidecar(single)
         print(f"  {single.name}: {single.stat().st_size / (1024**3):.2f} GiB", flush=True)
 
@@ -782,6 +949,8 @@ if __name__ == "__main__":
     pa.add_argument("--engines-dir", type=Path, required=True)
     pa.add_argument("--version", default="0.3.0")
     pa.add_argument("--weights-release", default="weights-v0.2.0")
+    pa.add_argument("--coreml-templates", type=Path, default=None)
+    pa.add_argument("--coreml-helper", type=Path, default=None)
     pa.add_argument("--output", type=Path, required=True)
     pa.add_argument("--single-local-zip", action="store_true")
 
