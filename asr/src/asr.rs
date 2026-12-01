@@ -188,9 +188,7 @@ impl<'a> Utterance<'a> {
 }
 
 fn append_segment(text: &mut String, segment: &str) {
-    if text.ends_with(|c: char| c.is_ascii_alphanumeric())
-        && segment.starts_with(|c: char| c.is_ascii_alphanumeric())
-    {
+    if !text.is_empty() && !segment.is_empty() {
         text.push(' ');
     }
     text.push_str(segment);
