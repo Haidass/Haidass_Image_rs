@@ -1,0 +1,163 @@
+name: ASR Engine CI
+
+'on':
+  pull_request:
+    paths: ['asr/**', 'tools/asr/**', '.github/workflows/asr.yml', 'licenses/Apache-2.0.txt']
+  push:
+    branches: ['main']
+    tags: ['asr-engine-v*', 'asr-weights-v*']
+    paths: ['asr/**', 'tools/asr/**', '.github/workflows/asr.yml', 'licenses/Apache-2.0.txt']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  TOOLCHAIN: '1.100.0'
+  CARGO_TERM_COLOR: always
+
+jobs:
+  weights:
+    name: Package X-ASR weights
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.12'
+      - name: Package and verify the model assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" == asr-weights-v* ]]; then
+            args+=(--tag "$GITHUB_REF_NAME")
+          fi
+          python tools/asr/package.py weights --out dist/asr/weights --fixture fixtures/sample.wav "${args[@]}"
+          (cd dist/asr/weights && sha256sum --check --strict SHA256SUMS.txt)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: asr-weights
+          path: dist/asr/weights/*
+          if-no-files-found: error
+          compression-level: 0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: asr-smoke-fixture
+          path: fixtures/sample.wav
+          if-no-files-found: error
+          retention-days: 1
+
+  build:
+    name: Build and test (${{ matrix.target }})
+    needs: weights
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2022
+            target: x86_64-pc-windows-msvc
+            rustflags: '-C target-cpu=x86-64 -C target-feature=+crt-static'
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            rustflags: '-C target-cpu=x86-64'
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            rustflags: ''
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            rustflags: '-C target-cpu=x86-64'
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      TARGET: ${{ matrix.target }}
+      RUSTFLAGS: ${{ matrix.rustflags }}
+      CARGO_TARGET_DIR: ${{ github.workspace }}/asr/target
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.12'
+      - name: Install Rust and build the ASR engine
+        run: |
+          rustup toolchain install $env:TOOLCHAIN --profile minimal --target $env:TARGET
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo "+$env:TOOLCHAIN" build --manifest-path asr/Cargo.toml --release --locked --target $env:TARGET
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Package the engine and its runtime
+        run: |
+          $argsForTag = @()
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -like 'asr-engine-v*') {
+            $argsForTag = @('--tag', $env:GITHUB_REF_NAME)
+          }
+          $binDir = "$env:CARGO_TARGET_DIR/$env:TARGET/release"
+          python tools/asr/package.py engine --out dist/asr/engine --target $env:TARGET --bin-dir $binDir --revision $env:GITHUB_SHA @argsForTag
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: asr-weights
+          path: dist/asr/weights
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: asr-smoke-fixture
+          path: fixtures
+      - name: Transcribe with the extracted release archives
+        run: |
+          $engine = Get-ChildItem 'dist/asr/engine' -File | Where-Object Name -NotLike '*.sha256'
+          $weights = Get-ChildItem 'dist/asr/weights/*.zip' -File
+          python tools/asr/smoke.py $engine.FullName $weights.FullName fixtures/sample.wav
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: asr-engine-${{ matrix.target }}
+          path: dist/asr/engine/*
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    name: Publish ASR release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: startsWith(github.ref_name, 'asr-engine-v')
+        with:
+          pattern: asr-engine-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: startsWith(github.ref_name, 'asr-weights-v')
+        with:
+          name: asr-weights
+          path: dist
+      - name: Verify and publish ASR assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          GH_PROMPT_DISABLED: '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          if [[ "$GITHUB_REF_NAME" == asr-engine-v* ]]; then
+            sha256sum --check --strict ./*.sha256
+            title="HAIDASS ASR Engine ${GITHUB_REF_NAME#asr-engine-v}"
+            notes="CPU streaming recognition and WAV transcription for Windows x64, Linux x64, and macOS Apple Silicon and Intel. Download weights separately. See the [ASR guide](https://github.com/$GH_REPO/blob/$GITHUB_REF_NAME/asr/README.md)."
+          else
+            sha256sum --check --strict SHA256SUMS.txt
+            title="HAIDASS ASR Weights ${GITHUB_REF_NAME#asr-weights-v}"
+            notes="X-ASR Chinese–English streaming Zipformer2 INT8 weights, shared across all supported platforms. See the manifest for provenance, licensing, checksums and the minimum engine version."
+          fi
+          gh release create "$GITHUB_REF_NAME" ./* --repo "$GH_REPO" --verify-tag --latest=false --title "$title" --notes "$notes"
