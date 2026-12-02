@@ -29,14 +29,14 @@ cargo test --locked --manifest-path tts/Cargo.toml
 
 可从 [Umeko 语音 All-in-One 发行页](https://github.com/Haidass/Haidass_rs/releases/tag/umeko-all-in-one-packages) 下载 `umkeo-tts.zip`，从包内取出已转换的语音模型文件。也可以用 [Python 导出工具](export/README.md) 转换本地 GPT-SoVITS 模型。源码检出只有引擎和导出工具，音色和权重随各自的许可分发。
 
-在仓库根目录解压需要的文件：
+在仓库根目录解压模型和随附许可。
 
 ```sh
 unzip umkeo-tts.zip 'runtime/base/*' 'runtime/voices/*' 'runtime/langs/*' \
   'runtime/notices/*' -d ./models/tts
 ```
 
-下面是 `--data-dir` 对应的目录，以 `narrator_female` 旁白音色为例。独立 `.gsvpack` 音色可以直接放进 `voices/`，无需共享底座。
+`--data-dir` 指向 `models/tts/runtime/`。`narrator_female` 旁白使用 `voices/` 下的共享底座，独立 `.gsvpack` 音色可直接放入 `voices/`。
 
 ```text
 models/tts/runtime/
