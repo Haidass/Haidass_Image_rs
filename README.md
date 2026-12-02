@@ -1,6 +1,26 @@
-# haidass-image-rs
+# Haidass_rs
 
-Rust CPU inference engine and weight quantizer for [`DALabCommunity/Haidass-Image-Instruct`](https://huggingface.co/DALabCommunity/Haidass-Image-Instruct) (`Qwen-Image-2.1` 0.6B single-stream DiT + `Qwen/Qwen3-0.6B` text encoder + `AutoencoderKLQwenImage21` VAE + on-demand rank-128 Writing LoRA). It runs without a Python runtime.
+Local inference engines for image synthesis, text-to-speech, and speech recognition. Each engine builds independently with Rust and loads its model files at runtime.
+
+| Engine | Entry point | Model files |
+| --- | --- | --- |
+| [Image synthesis](#image-synthesis) | `haidass-infer`, `haidass-convert` | `.himg` bundles |
+| [Speech synthesis](#speech-synthesis) | `umeko-local` | GPT-SoVITS `.gsvpack` / `.refpack` |
+| [Speech recognition](#speech-recognition) | `haidass-asr` | X-ASR INT8 model files |
+
+## Speech synthesis
+
+The [GPT-SoVITS engine](tts/README.md) runs v2, v2Pro, and v2ProPlus models on the CPU via ONNX Runtime. `umeko-local` can synthesize WAV files from the command line or serve the Umeko-compatible HTTP and MCP APIs on localhost. Python is required only for [exporting model packs](tts/export/README.md).
+
+On macOS, set `MACOSX_DEPLOYMENT_TARGET=13.4` for the bundled ONNX Runtime.
+
+```sh
+cargo build --locked --release --manifest-path tts/Cargo.toml
+./tts/target/release/umeko-local --data-dir ./models/tts/runtime synth \
+  --voice narrator_female --text '你好，欢迎使用离线语音合成。' --lang zh --output speech.wav
+```
+
+See the [TTS guide](tts/README.md#准备模型) for the required voice and base files and the [pack format](tts/PACK_FORMAT.md) for custom models.
 
 ## Speech recognition
 
@@ -9,7 +29,11 @@ file transcription of mixed Mandarin and English on Windows, macOS (Intel
 and Apple Silicon), and Linux. ASR binaries and the shared X-ASR INT8 weights
 are versioned and released independently from the image engine.
 
-## Architecture
+## Image synthesis
+
+Rust CPU inference engine and weight quantizer for [`DALabCommunity/Haidass-Image-Instruct`](https://huggingface.co/DALabCommunity/Haidass-Image-Instruct) (`Qwen-Image-2.1` 0.6B single-stream DiT + `Qwen/Qwen3-0.6B` text encoder + `AutoencoderKLQwenImage21` VAE + on-demand rank-128 Writing LoRA). It runs without a Python runtime.
+
+### Architecture
 
 ![Engine architecture. Safetensors are converted to .himg weights, then the inference CLI uses those weights and a prompt to produce a PNG. The benchmark exercises the CPU kernels.](docs/images/engine-architecture.png)
 
@@ -19,7 +43,7 @@ The converter writes memory-mapped `.himg` bundles. Inference dispatches the sam
 
 The DiT reuses the text prefix KV cache during sampling. Quoted text selects the pre-merged Writing LoRA bundle when it is available. The fox in the diagram is an illustration.
 
-## Apple Silicon
+### Apple Silicon
 
 Build and run natively in an arm64 terminal with Rust 1.100.0.
 
@@ -38,7 +62,7 @@ The macOS arm64 build selects NEON USDOT on CPUs with I8MM, NEON SDOT on CPUs wi
 
 An experimental Core ML backend is available on macOS 15 and newer. It runs all 34 image-token denoising blocks with CPU and Neural Engine enabled. See [Core ML export, usage, and measurements](docs/coreml.md).
 
-### Apple M4 microbenchmarks
+#### Apple M4 microbenchmarks
 
 Release builds compiled with Rust 1.100.0 and run with 8 Rayon threads. The scalar baseline is the upstream kernel on the same M4.
 
@@ -48,7 +72,7 @@ Release builds compiled with Rust 1.100.0 and run with 8 Rayon threads. The scal
 | Fused QKV GEMM (2048 × 3456 × 1152), Q4 | 193.43 ms | 12.88 ms | 15.0× |
 | 18-head quantized attention, 1024 queries × 1056 keys | 136.64 ms | 20.19 ms | 6.8× |
 
-## Key Engineering & Optimization Highlights
+### Key Engineering & Optimization Highlights
 
 1. **Custom x86-64 AVX-VNNI (`_mm256_dpbusd_avx_epi32`) `6×16` Quantized GEMM (`Q8K128` / `Q4K128`)**
    - Offline-packed `NR=16, K_group=128` 64-byte aligned weight blocks with precomputed `w_bias` and per-group scales (`Q8K128` cosine similarity vs FP32: **0.999959**, peak **3.27–3.31 TOPS** on Intel Core i7-12700).
@@ -77,15 +101,15 @@ Release builds compiled with Rust 1.100.0 and run with 8 Rayon threads. The scal
    - `--preset balanced`: 28-step Euler + light TeaCache (`0.08`) + late CFG skip (`t <= 0.10`) — visually nearly indistinguishable from 50-step quality at **2.6× speedup**.
    - `--preset fast`: 20-step Euler + TeaCache (`0.14`) + late CFG skip (`t <= 0.18`) — **4.4× speedup** (**~17.3 s** total!).
 
-## Benchmarks (Intel Core i7-12700, 12C/20T, AVX-VNNI, `--threads 16`, 512×512)
+### Benchmarks (Intel Core i7-12700, 12C/20T, AVX-VNNI, `--threads 16`, 512×512)
 
-### Model Size Compression
+#### Model Size Compression
 | Bundle | Original HF Safetensors | `.himg` (`f32`, Pure FP32) | `.himg` (`bf16`, Lossless Native) | `.himg` (`q8`, Fast) | `.himg` (`q4-mixed`) |
 |---|---:|---:|---:|---:|---:|
 | Main (Qwen3 + DiT Base + VAE + Tokenizer) | 3,862 MB | **5,531 MB** | **3,275 MB** (100% lossless vs F32) | **1,503 MB** (2.57× smaller) | **1,013 MB** (3.81× smaller) |
 | Writing LoRA (pre-merged DiT) | +383 MB (F32 LoRA) | **2,279 MB** | **1,161 MB** | **636 MB** (0% overhead) | **356 MB** |
 
-### End-to-End 512×512 Generation Latency (Same PyTorch Initial Latent `seed=71204`)
+#### End-to-End 512×512 Generation Latency (Same PyTorch Initial Latent `seed=71204`)
 | Mode | Quant | Attn | Steps (Evals / Cached) | Qwen3 | DiT Denoise | VAE Decode | **Total E2E** | PSNR / MAE vs F32 |
 |---|---|---|---:|---:|---:|---:|---:|---|
 | `--preset quality` | `f32` | `fp32` | 50 (50 / 0) | 316 ms | 236.43 s | 8.98 s | **246.44 s** | Baseline (`cos=1.000000` vs PyTorch) |
@@ -97,9 +121,9 @@ Release builds compiled with Rust 1.100.0 and run with 8 Rayon threads. The scal
 
 > **Full-Precision (`--quant f32` / `--quant bf16`)**: Unquantized bundles automatically use the register-blocked `6×16` AVX2+FMA SGEMM (or Apple Accelerate BLAS on macOS) and exact FP32 attention (`sdpa_f32_qchunk`), achieving `cosine = 1.00000000` (`rel_L2 = 3.7e-6`) against PyTorch FP32 while running ~2× faster than PyTorch CPU. Because original HF `dit.safetensors` and `Qwen3-0.6B` weights are natively BF16 while norms and VAE remain F32, `--quant bf16` produces **bit-for-bit identical 512×512 PNG pixels** to `--quant f32` at 41% smaller size (`3.28 GB` vs `5.53 GB`).
 
-## Quick Start
+### Quick Start
 
-### 1. Build the portable CPU engine (Rust 1.100.0)
+#### 1. Build the portable CPU engine (Rust 1.100.0)
 ```powershell
 cargo build --locked --release
 ```
@@ -109,7 +133,7 @@ The end-to-end timings above were measured on one Windows AVX-VNNI machine.
 Engine archives are independent of model data. See [model provenance and format](docs/model-weights.md)
 before downloading or converting weights.
 
-### 2. Convert Hugging Face Models (Lossless Full-Precision or Quantized)
+#### 2. Convert Hugging Face Models (Lossless Full-Precision or Quantized)
 ```powershell
 # Lossless native full precision (BF16 DiT/Qwen3 + F32 norms & VAE, 3.28 GB, pixel-identical to F32)
 .\target\release\haidass-convert.exe `
@@ -136,7 +160,7 @@ before downloading or converting weights.
   --writing-output models\haidass-q8-writing.himg
 ```
 
-### 3. Generate Images
+#### 3. Generate Images
 ```powershell
 # Recommended balanced mode (~26-29s on CPU)
 .\target\release\haidass-infer.exe "A red fox listening at the edge of a frosted field, its tail curled over brown leaves." `
@@ -155,7 +179,7 @@ before downloading or converting weights.
   --model models\haidass-q8.himg --seed 41 --preset balanced --threads 16 --output sign.png
 ```
 
-### 4. Run SIMD Micro-Benchmarks
+#### 4. Run SIMD Micro-Benchmarks
 ```powershell
 .\target\release\haidass-bench.exe 16
 ```
