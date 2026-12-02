@@ -72,7 +72,6 @@ def load_checkpoint(path, sovits=False):
 
 def load_models(directory, arch_override=None):
     from AR.models.t2s_model import Text2SemanticDecoder
-    from module.models import SynthesizerTrn
 
     s1, _ = load_checkpoint(directory / "gpt_weights.ckpt")
     t2s = Text2SemanticDecoder(s1["config"]).eval()
@@ -80,13 +79,20 @@ def load_models(directory, arch_override=None):
     if (t2s.num_layers, t2s.model_dim, t2s.embedding_dim, t2s.EOS) != (24, 512, 512, 1024):
         raise ValueError("Incompatible T2S model dimensions")
 
-    s2, header = load_checkpoint(directory / "sovits_weights.pth", sovits=True)
+    model, arch, data = load_sovits(directory / "sovits_weights.pth", arch_override)
+    return t2s, model, arch, data
+
+
+def load_sovits(path, arch_override=None):
+    from module.models import SynthesizerTrn
+
+    s2, header = load_checkpoint(path, sovits=True)
     config, weights = s2["config"], s2["weight"]
     def fields(config_section):
         return dict(config_section.items()) if hasattr(config_section, "items") else vars(config_section).copy()
 
     model_config = fields(config["model"])
-    with (directory / "sovits_weights.pth").open("rb") as stream:
+    with path.open("rb") as stream:
         signature = hashlib.md5(stream.read(8192), usedforsecurity=False).hexdigest()
     tagged = PRO_HEADERS.get(header) or OFFICIAL_PRO_SIGNATURES.get(signature)
     declared = model_config.get("version")
@@ -113,7 +119,7 @@ def load_models(directory, arch_override=None):
     missing = [key for key in missing if not key.startswith("enc_q.")]
     if missing or unexpected:
         raise ValueError(f"Incompatible SoVITS weights: missing {missing}, unexpected {unexpected}")
-    return t2s, model, arch, data
+    return model, arch, data
 
 
 class TextFeatures:

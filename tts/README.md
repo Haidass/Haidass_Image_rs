@@ -57,6 +57,28 @@ models/tts/runtime/
 
 可以用 `inspect ./models/tts/runtime/voices/narrator_female.refpack --verify-sha256` 校验音色包。自定义模型的容器、参考缓存和 ONNX 张量签名见 [打包格式规范](PACK_FORMAT.md)。
 
+## 参考音频克隆
+
+提供一段 **3–10 秒、单人、无背景音乐的录音**和逐字转写。导出工具在本机提取参考音频的语义和音色特征，生成 `.refpack`。生成新文本时，Rust 引擎复用现有 GPT-SoVITS 底座权重。音色包包含转写和参考特征，文件体积随参考文本长度变化。
+
+先准备 [导出工具环境](export/README.md#环境)，以及共享 `.gsvpack` 和当初转换它所用的原始 SoVITS `.pth`。工具会比对源权重 SHA-256 和包内各模型的校验值。使用 All-in-One 的 `base-v2proplus.gsvpack` 时，取 [对应的官方 v2ProPlus 检查点](https://huggingface.co/lj1995/GPT-SoVITS/resolve/8f8857563c040d542de108a2c18b0425abd6c9c5/v2Pro/s2Gv2ProPlus.pth)。
+
+在仓库根目录运行以下命令。参考语言可选 `zh`、`en`、`ja`、`ko` 或 `yue`，相应的离线预处理资源与模型转换相同。中文需要 RoBERTa 与 G2PW，Pro 系列还需要 ERes2NetV2。公开预训练文件见 [GPT-SoVITS 权重目录](https://huggingface.co/lj1995/GPT-SoVITS/tree/8f8857563c040d542de108a2c18b0425abd6c9c5)。
+
+```sh
+python tts/export/clone_voice.py ./reference.wav \
+  --ref-text '请换成参考录音中实际说出的文字。' --ref-lang zh \
+  --gsv-root /path/to/GPT-SoVITS \
+  --sovits ./models/tts/s2Gv2ProPlus.pth \
+  --base-pack ./models/tts/runtime/voices/base-v2proplus.gsvpack \
+  --output ./models/tts/runtime/voices/my_voice.refpack --name '我的音色'
+
+./tts/target/release/umeko-local --data-dir ./models/tts/runtime synth \
+  --voice my_voice --text '这是一段用新音色合成的文字。' --lang zh --output cloned.wav
+```
+
+文件名 `my_voice` 是 `--voice` 使用的标识。将生成的 `.refpack` 和本次选用的共享 `.gsvpack` 一起放在 `voices/` 下，使用不同的文件名和显示名区分音色。已启动的服务可重启后重新读取音色列表。
+
 ## 用作本地服务
 
 ```sh

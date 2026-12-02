@@ -29,6 +29,10 @@ uv run python acceptance.py --synthetic-smoke
 
 `requirements.txt` 可用于给已有上游环境补齐 ONNX 工具链。Smoke 使用合成权重验证四张图的导出、T2S INT8 量化、动态 KV 长度和 VITS 变速、ZIP 与目录模式、GSVC 校验和纯 ORT 合成。
 
+## 从录音导出音色
+
+已有共享底座时，可用 `clone_voice.py` 从新录音和转写生成 `.refpack`。生成音色只需与底座匹配的 SoVITS 源检查点，GPT 权重由现有底座提供。完整命令见 [参考音频克隆](../README.md#参考音频克隆)。
+
 ## 转换与打包
 
 下载并校验 Release 中的仁菜、播音女声和播音男声，再导出公共底座、生成对拍固件和清单。

@@ -20,6 +20,8 @@ cargo build --locked --release --manifest-path tts/Cargo.toml
   --voice narrator_female --text '你好，欢迎使用离线语音合成。' --lang zh --output speech.wav
 ```
 
+To clone a voice from a recording and its transcript, see [reference voice export](tts/README.md#参考音频克隆).
+
 See the [TTS guide](tts/README.md#准备模型) for the required voice and base files and the [pack format](tts/PACK_FORMAT.md) for custom models.
 
 ## Speech recognition
@@ -32,6 +34,12 @@ are versioned and released independently from the image engine.
 ## Image synthesis
 
 Rust CPU inference engine and weight quantizer for [`DALabCommunity/Haidass-Image-Instruct`](https://huggingface.co/DALabCommunity/Haidass-Image-Instruct) (`Qwen-Image-2.1` 0.6B single-stream DiT + `Qwen/Qwen3-0.6B` text encoder + `AutoencoderKLQwenImage21` VAE + on-demand rank-128 Writing LoRA). It runs without a Python runtime.
+
+### Gallery
+
+[![48 Haidass-Image-Instruct examples covering scenes, portraits, products, counting, and lettering](https://huggingface.co/DALabCommunity/Haidass-Image-Instruct/resolve/7b0b7bcf3933d76ac5746bb58a3cc73f5e4d5ff3/assets/gallery.jpg)](https://huggingface.co/DALabCommunity/Haidass-Image-Instruct)
+
+These 512 × 512 examples come from the [original Haidass-Image-Instruct model card](https://huggingface.co/DALabCommunity/Haidass-Image-Instruct).
 
 ### Architecture
 

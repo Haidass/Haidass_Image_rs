@@ -45,6 +45,11 @@ jobs:
           rustup toolchain install "$TOOLCHAIN" --profile minimal --target "$TTS_TARGET"
           if [[ "$RUNNER_OS" == macOS ]]; then export MACOSX_DEPLOYMENT_TARGET=13.4; fi
           cargo "+$TOOLCHAIN" test --locked --all-targets --target "$TTS_TARGET"
-      - name: Parse the model exporter source
+      - name: Test reference voice packaging
         if: runner.os == 'Linux'
-        run: python3 -m compileall -q export
+        run: |
+          python3 -m compileall -q export
+          python3 -m venv "$RUNNER_TEMP/tts-export-venv"
+          python="$RUNNER_TEMP/tts-export-venv/bin/python"
+          "$python" -m pip install 'numpy>=1.24,<2'
+          "$python" -m unittest discover -s export -p test_clone_voice.py
