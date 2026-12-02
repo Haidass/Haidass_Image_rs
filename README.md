@@ -2,6 +2,13 @@
 
 Rust CPU inference engine and weight quantizer for [`DALabCommunity/Haidass-Image-Instruct`](https://huggingface.co/DALabCommunity/Haidass-Image-Instruct) (`Qwen-Image-2.1` 0.6B single-stream DiT + `Qwen/Qwen3-0.6B` text encoder + `AutoencoderKLQwenImage21` VAE + on-demand rank-128 Writing LoRA). It runs without a Python runtime.
 
+## Speech recognition
+
+[HAIDASS ASR](asr/README.md) is a separate Rust CPU engine for streaming and
+file transcription of mixed Mandarin and English on Windows, macOS (Intel
+and Apple Silicon), and Linux. ASR binaries and the shared X-ASR INT8 weights
+are versioned and released independently from the image engine.
+
 ## Architecture
 
 ![Engine architecture. Safetensors are converted to .himg weights, then the inference CLI uses those weights and a prompt to produce a PNG. The benchmark exercises the CPU kernels.](docs/images/engine-architecture.png)

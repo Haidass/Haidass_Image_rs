@@ -11,3 +11,5 @@
 *.mlpackage/
 *.mlmodelc/
 __pycache__/
+
+/asr/target/
