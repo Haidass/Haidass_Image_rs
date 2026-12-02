@@ -13,3 +13,9 @@
 __pycache__/
 
 /asr/target/
+
+/tts/target/
+/tts/export/.venv/
+/tts/export/.pytest_cache/
+/tts/export/downloads/
+/tts/export/dist/

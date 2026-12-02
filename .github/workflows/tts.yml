@@ -1,0 +1,50 @@
+name: TTS Engine CI
+
+'on':
+  pull_request:
+    paths: ['tts/**', '.github/workflows/tts.yml']
+  push:
+    branches: ['main']
+    paths: ['tts/**', '.github/workflows/tts.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  TOOLCHAIN: '1.100.0'
+
+jobs:
+  test:
+    name: TTS (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - runner: windows-2022
+            target: x86_64-pc-windows-msvc
+    defaults:
+      run:
+        working-directory: tts
+    env:
+      TTS_TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test the TTS runtime and ONNX backend
+        shell: bash
+        run: |
+          rustup toolchain install "$TOOLCHAIN" --profile minimal --target "$TTS_TARGET"
+          if [[ "$RUNNER_OS" == macOS ]]; then export MACOSX_DEPLOYMENT_TARGET=13.4; fi
+          cargo "+$TOOLCHAIN" test --locked --all-targets --target "$TTS_TARGET"
+      - name: Parse the model exporter source
+        if: runner.os == 'Linux'
+        run: python3 -m compileall -q export
