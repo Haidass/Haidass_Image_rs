@@ -8,6 +8,7 @@ rust-version = "1.100"
 coreml = []
 
 [dependencies]
+base64 = "0.13"
 clap = { version = "4", features = ["derive"] }
 half = "2.4"
 image = { version = "0.25", default-features = false, features = ["png"] }

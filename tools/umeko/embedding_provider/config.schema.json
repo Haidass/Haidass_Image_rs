@@ -1,0 +1,12 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "max_tokens": {
+      "type": "integer"
+    },
+    "threads": {
+      "type": "integer"
+    }
+  }
+}

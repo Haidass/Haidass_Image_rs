@@ -1,12 +1,52 @@
 # Haidass_rs
 
-Local inference engines for image synthesis, text-to-speech, and speech recognition. Each engine builds independently with Rust and loads its model files at runtime.
+Local Rust inference engines for image synthesis, text-to-speech, speech recognition, and text embeddings. The engines load their model files at runtime.
 
 | Engine | Entry point | Model files |
 | --- | --- | --- |
 | [Image synthesis](#image-synthesis) | `haidass-infer`, `haidass-convert` | `.himg` bundles |
 | [Speech synthesis](#speech-synthesis) | `umeko-local` | GPT-SoVITS `.gsvpack` / `.refpack` |
 | [Speech recognition](#speech-recognition) | `haidass-asr` | X-ASR INT8 model files |
+| [Text embeddings](#text-embeddings) | `haidass-embed` | Qwen3-Embedding-4B BF16 Safetensors or INT8 `.himg` |
+
+## Text embeddings
+
+`haidass-embed` runs [Qwen3-Embedding-4B](https://huggingface.co/Qwen/Qwen3-Embedding-4B) locally. It pools the last token and L2-normalizes the result. The default vector has 2560 dimensions. The `dimensions` option selects a Matryoshka prefix from 32 to 2560 dimensions and normalizes that prefix. Text is tokenized with the official tokenizer and its special-token template. Format retrieval queries as instructed on the model card when your retrieval task calls for it.
+
+Keep `config.json`, `tokenizer.json`, `model.safetensors.index.json`, and both official Safetensors shards in `./qwen3-embedding-4b`. BF16 uses the original weights with FP32 computation. The INT8 converter quantizes the linear and token embedding weights and retains FP32 normalization. On Apple Silicon, the engine uses Accelerate for BF16-weight projections and the existing integer dot-product kernels for INT8 projections.
+
+```sh
+cargo build --locked --release --bin haidass-embed
+
+printf '%s\n' '{"input":["上海的天气","What is the capital of China?"],"dimensions":256}' |
+  target/release/haidass-embed embed --precision bf16 --model-dir ./qwen3-embedding-4b
+
+target/release/haidass-embed quantize --model-dir ./qwen3-embedding-4b \
+  --output ./qwen3-embedding-4b/qwen3-embedding-4b-int8.himg
+
+printf '%s\n' '{"input":"上海的天气"}' |
+  target/release/haidass-embed embed --precision int8 --model-dir ./qwen3-embedding-4b \
+    --int8-file ./qwen3-embedding-4b/qwen3-embedding-4b-int8.himg
+```
+
+Each invocation memory-maps only the selected checkpoint and releases the mappings on exit. INT8 inference needs the converted file and official `tokenizer.json`. The CLI accepts strings or Qwen token IDs, singly or in batches of up to 64. For pretokenized input, include the special tokens required by your application. The default sequence limit is 2048 tokens. Use `--max-tokens` to raise it up to 32768 if your memory and latency budget permit.
+
+### Umeko Provider
+
+The Provider ZIP requires an Umeko build with the `embedding` Provider capability and the OpenAI `/v1/embeddings` route. In **Settings → Providers → Custom providers**, import the ZIP, set the model directory, and optionally enter the INT8 file path. Sign in to register the models discovered on disk, then enable the OpenAI proxy. The ZIP includes the native executable for its platform. Checkpoints stay on disk outside the ZIP and are opened only when a request calls for them.
+
+```sh
+# Build a ZIP for the Apple Silicon binary shown above.
+python3 tools/umeko/pack_embedding_provider.py --platform macos-arm64 \
+  --engine target/release/haidass-embed --output haidass-qwen3-embedding-macos-arm64.zip
+
+# UMEKO_BASE_URL is the proxy URL including /v1. UMEKO_API_KEY is its API key.
+curl "$UMEKO_BASE_URL/embeddings" -H "Authorization: Bearer $UMEKO_API_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen3-embedding-4b-int8","input":["你好","hello"],"dimensions":256}'
+```
+
+Use `qwen3-embedding-4b-bf16` for BF16. The proxy's `GET /v1/models` lists the configured model aliases. The response provides OpenAI-style vector rows and token usage, with `encoding_format` set to `float` or `base64`. The Provider runs one local inference at a time to limit memory use.
 
 ## Speech synthesis
 

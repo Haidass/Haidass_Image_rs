@@ -1,4 +1,5 @@
 pub mod dit;
+pub mod embedding;
 pub mod format;
 pub mod qwen3;
 pub mod rng;
