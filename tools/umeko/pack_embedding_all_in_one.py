@@ -148,7 +148,7 @@ def build(args):
         )
         if args.part_mib:
             path.with_name(path.name + ".parts.sha256").write_text(sums(output.parts), encoding="ascii")
-        ready = sorted(Path(stage).iterdir())
+        ready = sorted(file for file in Path(stage).iterdir() if not file.name.startswith("._"))
         for file in ready:
             destination = args.output.parent / file.name
             if destination.exists():
