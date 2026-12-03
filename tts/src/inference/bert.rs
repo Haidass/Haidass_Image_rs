@@ -20,6 +20,7 @@ use tracing::{info, warn};
 
 use crate::inference::{ort_err, shared_ort_env};
 use crate::pack::PackContainer;
+use crate::text::{BertSpan, PreprocessedSegment};
 
 pub const BERT_DIM: usize = 1024;
 
@@ -119,6 +120,34 @@ impl BertEngine {
             loaded: None,
             warned_missing: false,
         }
+    }
+
+    pub(crate) fn features_for_segment(&mut self, seg: &PreprocessedSegment) -> Result<Vec<f32>> {
+        let l_text = seg.phone_ids.len();
+        let mut out = vec![0.0_f32; BERT_DIM * l_text];
+        let mut col_offset = 0usize;
+        for span in &seg.bert_spans {
+            match span {
+                BertSpan::Zeros { phone_count } => {
+                    col_offset += *phone_count;
+                }
+                BertSpan::Chinese { norm_text, word2ph } => {
+                    let span_len: usize = word2ph.iter().sum();
+                    if span_len == 0 {
+                        continue;
+                    }
+                    let feat = self.compute_zh_features(norm_text, word2ph)?;
+                    for d in 0..BERT_DIM {
+                        let src_row = &feat[d * span_len..(d + 1) * span_len];
+                        let dst_row =
+                            &mut out[d * l_text + col_offset..d * l_text + col_offset + span_len];
+                        dst_row.copy_from_slice(src_row);
+                    }
+                    col_offset += span_len;
+                }
+            }
+        }
+        Ok(out)
     }
 
     pub fn is_loaded(&self) -> bool {

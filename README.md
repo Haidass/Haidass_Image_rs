@@ -20,7 +20,7 @@ cargo build --locked --release --manifest-path tts/Cargo.toml
   --voice narrator_female --text '你好，欢迎使用离线语音合成。' --lang zh --output speech.wav
 ```
 
-To clone a voice from a recording and its transcript, see [reference voice export](tts/README.md#参考音频克隆).
+`umeko-local clone` turns a reference WAV and its transcript into a reusable `.refpack`. It loads an optional ONNX encoder pack and shares the same executable as `synth`. See the [voice cloning guide](tts/README.md#参考音频克隆).
 
 See the [TTS guide](tts/README.md#准备模型) for the required voice and base files and the [pack format](tts/PACK_FORMAT.md) for custom models.
 

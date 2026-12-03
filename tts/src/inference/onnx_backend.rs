@@ -31,7 +31,7 @@ use crate::inference::{
 };
 use crate::pack::{RefCache, ResolvedVoice};
 use crate::text::lang_pack::LangPackRegistry;
-use crate::text::{preprocess_segment, split_text_segments, BertSpan, PreprocessedSegment};
+use crate::text::{preprocess_segment, split_text_segments, PreprocessedSegment};
 
 struct LoadedModelSet {
     model_pack_key: PathBuf,
@@ -146,37 +146,6 @@ impl OnnxBackend {
         Ok(())
     }
 
-    fn build_text_bert(
-        bert: &mut BertEngine,
-        seg: &PreprocessedSegment,
-    ) -> Result<Vec<f32>> {
-        let l_text = seg.phone_ids.len();
-        let mut out = vec![0.0_f32; BERT_DIM * l_text];
-        let mut col_offset = 0usize;
-        for span in &seg.bert_spans {
-            match span {
-                BertSpan::Zeros { phone_count } => {
-                    col_offset += *phone_count;
-                }
-                BertSpan::Chinese { norm_text, word2ph } => {
-                    let span_len: usize = word2ph.iter().sum();
-                    if span_len == 0 {
-                        continue;
-                    }
-                    let feat = bert.compute_zh_features(norm_text, word2ph)?;
-                    for d in 0..BERT_DIM {
-                        let src_row = &feat[d * span_len..(d + 1) * span_len];
-                        let dst_row =
-                            &mut out[d * l_text + col_offset..d * l_text + col_offset + span_len];
-                        dst_row.copy_from_slice(src_row);
-                    }
-                    col_offset += span_len;
-                }
-            }
-        }
-        Ok(out)
-    }
-
     fn synthesize_one_segment(
         inner: &mut OnnxInner,
         voice: &ResolvedVoice,
@@ -184,7 +153,7 @@ impl OnnxBackend {
         params: &SynthesisParams,
         cancel: &AtomicBool,
     ) -> Result<Vec<f32>> {
-        let text_bert = Self::build_text_bert(&mut inner.bert, seg)?;
+        let text_bert = inner.bert.features_for_segment(seg)?;
         let ref_cache = &inner.ref_cache.as_ref().unwrap().cache;
         let models = inner.models.as_mut().unwrap();
 

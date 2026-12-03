@@ -527,3 +527,132 @@ fn real_ort_end_to_end_v2proplus_pipeline_and_idle_unload() {
     assert!(!st_after.initialized);
     assert!(!st_after.bert_loaded);
 }
+
+#[test]
+fn native_clone_cli_creates_a_verified_shared_base_refpack() {
+    use std::process::Command;
+    use umeko_local::pack::{sha256_hex, PackContainer};
+
+    let root = tempdir().unwrap();
+    let voices = root.path().join("voices");
+    std::fs::create_dir(&voices).unwrap();
+    let base = voices.join("base.gsvpack");
+    let pack = root.path().join("encoders.clonepack");
+    let reference = root.path().join("reference.wav");
+    let output = voices.join("clone.refpack");
+    let hash = "0123456789abcdef".repeat(4);
+    let model = b"fixture base member";
+    let base_json = json!({
+        "name": "base", "slug": "base", "arch": "v2ProPlus", "ge_dim": 512,
+        "is_base_only": true, "source_weight_sha256": {"sovits_weights.pth": hash},
+        "sha256": {
+            "t2s_encoder.onnx": sha256_hex(model), "t2s_fsdec.onnx": sha256_hex(model),
+            "t2s_sdec.onnx": sha256_hex(model), "vits.onnx": sha256_hex(model)
+        }
+    });
+    write_stored_pack(
+        &base,
+        &[
+            ("voice.json", base_json.to_string().as_bytes()),
+            ("t2s_encoder.onnx", model),
+            ("t2s_fsdec.onnx", model),
+            ("t2s_sdec.onnx", model),
+            ("vits.onnx", model),
+        ],
+    )
+    .unwrap();
+    let semantic = build_model(
+        "semantic",
+        &[value_info(
+            "audio16",
+            DTYPE_FLOAT,
+            &[Dim::Val(1), Dim::Param("samples")],
+        )],
+        &[value_info("semantic", DTYPE_INT64, &[Dim::Val(2)])],
+        &[],
+        &[node(
+            "Constant",
+            "tokens",
+            &[],
+            &["semantic"],
+            &[attr_tensor("value", &tensor_i64("", &[2], &[11, 22]))],
+        )],
+    );
+    let style = build_model(
+        "style",
+        &[
+            value_info(
+                "spectrum",
+                DTYPE_FLOAT,
+                &[Dim::Val(1), Dim::Val(704), Dim::Param("frames")],
+            ),
+            value_info(
+                "fbank",
+                DTYPE_FLOAT,
+                &[Dim::Val(1), Dim::Param("mel_frames"), Dim::Val(80)],
+            ),
+        ],
+        &[value_info("ge", DTYPE_FLOAT, &[Dim::Val(512)])],
+        &[],
+        &[node(
+            "Constant",
+            "embedding",
+            &[],
+            &["ge"],
+            &[attr_tensor("value", &tensor_f32("", &[512], &[0.25; 512]))],
+        )],
+    );
+    let encoder_json = json!({
+        "schema_version": 1, "arch": "v2ProPlus", "ge_dim": 512, "sovits_sha256": hash,
+        "filter_length": 2048, "hop_length": 640, "win_length": 2048,
+        "sha256": {"semantic.onnx": sha256_hex(&semantic), "style.onnx": sha256_hex(&style)}
+    });
+    write_stored_pack(
+        &pack,
+        &[
+            ("clone.json", encoder_json.to_string().as_bytes()),
+            ("semantic.onnx", &semantic),
+            ("style.onnx", &style),
+        ],
+    )
+    .unwrap();
+    let pcm: Vec<_> = (0..3 * 16_000)
+        .map(|i| ((i as f32 * 0.1).sin()) * 0.3)
+        .collect();
+    std::fs::write(&reference, encode_pcm16_wav(&pcm, 16_000).unwrap()).unwrap();
+
+    let mut cli = Command::new(env!("CARGO_BIN_EXE_umeko-local"));
+    cli.arg("--data-dir")
+        .arg(root.path())
+        .arg("clone")
+        .arg("--reference")
+        .arg(&reference)
+        .args(["--ref-text", "A reference sentence.", "--ref-lang", "en"])
+        .arg("--base-pack")
+        .arg(&base)
+        .arg("--encoder-pack")
+        .arg(&pack)
+        .arg("--output")
+        .arg(&output)
+        .args(["--threads", "1"]);
+    let generated = cli.output().unwrap();
+    assert!(
+        generated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+    let original = std::fs::read(&output).unwrap();
+    assert!(!cli.output().unwrap().status.success());
+    assert_eq!(std::fs::read(&output).unwrap(), original);
+    let voice = VoiceRegistry::new(root.path())
+        .unwrap()
+        .resolve(Some("clone"))
+        .unwrap();
+    assert_eq!(voice.meta.base_pack.as_deref(), Some("base"));
+    voice.verify_integrity().unwrap();
+    let cache = voice.load_ref_cache().unwrap();
+    assert_eq!(cache.prompt_semantic, [11, 22]);
+    assert_eq!(cache.ge, vec![0.25; 512]);
+    let entries = PackContainer::open(&output).unwrap().list_entries();
+    assert_eq!(entries.len(), 2);
+}

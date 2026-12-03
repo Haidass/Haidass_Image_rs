@@ -31,10 +31,12 @@ num_cpus = "1.16"
 ort = { version = "2.0.0-rc.12", default-features = false, features = ["std", "ndarray"] }
 pinyin = "0.10"
 rand = "0.8"
+rustfft = "6"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tower-http = { version = "0.6", features = ["cors", "trace"] }
@@ -51,7 +53,6 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_
 libc = "0.2"
 
 [dev-dependencies]
-tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 
 [profile.release]
