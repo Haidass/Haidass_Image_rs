@@ -1,0 +1,76 @@
+name: Package Umeko ASR
+
+'on':
+  workflow_dispatch:
+    inputs:
+      engine_tag:
+        description: 'ASR engine release tag'
+        required: true
+        default: 'asr-engine-v0.1.0'
+      weights_tag:
+        description: 'ASR weights release tag'
+        required: true
+        default: 'asr-weights-v0.1.0'
+      publish:
+        description: 'Upload built packages to umeko-provider and umeko-all-in-one-packages'
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    name: Build & publish Umeko ASR Provider + All-in-One
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.12'
+      - name: Download official ASR engine and weights releases
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dl/engine dl/weights
+          gh release download "${{ inputs.engine_tag }}" --repo "$GH_REPO" --dir dl/engine --clobber
+          gh release download "${{ inputs.weights_tag }}" --repo "$GH_REPO" --dir dl/weights --clobber
+      - name: Build Umeko ASR Provider and All-in-One ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/umeko/pack_asr_all_in_one.py \
+            --engine-dir dl/engine \
+            --weights-dir dl/weights \
+            --out dist \
+            --engine-tag "${{ inputs.engine_tag }}" \
+            --weights-tag "${{ inputs.weights_tag }}"
+          (cd dist && sha256sum --check --strict haidass-asr-umeko-provider-latest.zip.sha256 umeko-asr.zip.sha256)
+      - name: Verify All-in-One archive integrity and Linux engine startup
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p verify_aio
+          unzip -q dist/umeko-asr.zip -d verify_aio
+          (cd verify_aio && sha256sum --check --strict SHA256SUMS.txt)
+          chmod +x verify_aio/engines/linux-x86_64/haidass-asr
+          LD_LIBRARY_PATH="$PWD/verify_aio/engines/linux-x86_64" \
+            verify_aio/engines/linux-x86_64/haidass-asr --model-dir verify_aio/weights/x-asr-zh-en-480ms-punct-int8 serve < /dev/null | grep -q '"type":"ready"'
+      - name: Upload to Umeko releases
+        if: ${{ inputs.publish }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release upload umeko-provider --repo "$GH_REPO" --clobber \
+            dist/haidass-asr-umeko-provider-latest.zip \
+            dist/haidass-asr-umeko-provider-latest.zip.sha256
+          gh release upload umeko-all-in-one-packages --repo "$GH_REPO" --clobber \
+            dist/umeko-asr.zip \
+            dist/umeko-asr.zip.sha256

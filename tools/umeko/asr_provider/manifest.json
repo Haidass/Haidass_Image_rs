@@ -1,0 +1,29 @@
+{
+  "apiVersion": 1,
+  "id": "haidass-asr",
+  "version": "0.1.0",
+  "name": "HAIDASS ASR",
+  "description": "Local CPU streaming Chinese-English speech recognition (X-ASR Zipformer2 INT8) for Windows, macOS, and Linux. Supports real-time dictation and WAV transcription with no API key.",
+  "entrypoint": "scripts/provider.py:create_provider",
+  "config": "config.json",
+  "configSchema": "config.schema.json",
+  "generationCapabilities": [
+    "transcription"
+  ],
+  "auth": {
+    "fields": [
+      {
+        "key": "model_directory",
+        "label": "权重目录（可选） / Model directory (optional)",
+        "required": false,
+        "secret": false
+      },
+      {
+        "key": "engine_path",
+        "label": "引擎路径（可选，haidass-asr / haidass-asr.exe） / Engine path (optional)",
+        "required": false,
+        "secret": false
+      }
+    ]
+  }
+}
