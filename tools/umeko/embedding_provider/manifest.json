@@ -1,0 +1,35 @@
+{
+  "apiVersion": 1,
+  "id": "haidass-qwen3-embedding",
+  "version": "0.1.0",
+  "name": "Haidass Qwen3 Embedding",
+  "description": "本地运行 Qwen3-Embedding-4B，支持 BF16 和 INT8，通过 Umeko 的 /v1/embeddings 使用。需使用支持 embedding Provider 的 Umeko。",
+  "entrypoint": "scripts/provider.py:create_provider",
+  "config": "config.json",
+  "configSchema": "config.schema.json",
+  "generationCapabilities": [
+    "embedding"
+  ],
+  "auth": {
+    "fields": [
+      {
+        "key": "model_directory",
+        "label": "模型目录（包含 tokenizer.json）",
+        "required": true,
+        "secret": false
+      },
+      {
+        "key": "int8_file",
+        "label": "INT8 .himg 权重路径（可选）",
+        "required": false,
+        "secret": false
+      },
+      {
+        "key": "engine_path",
+        "label": "自定义引擎路径（可选）",
+        "required": false,
+        "secret": false
+      }
+    ]
+  }
+}

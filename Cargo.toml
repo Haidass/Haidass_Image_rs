@@ -1,6 +1,6 @@
 [package]
 name = "haidass-image-rs"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.100"
 
@@ -8,6 +8,7 @@ rust-version = "1.100"
 coreml = []
 
 [dependencies]
+base64 = "0.13"
 clap = { version = "4", features = ["derive"] }
 half = "2.4"
 image = { version = "0.25", default-features = false, features = ["png"] }
