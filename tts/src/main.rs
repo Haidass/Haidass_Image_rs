@@ -2,6 +2,7 @@
 //! - `serve`   : run local HTTP + MCP TTS server (with OS lock & two-stage idle reclamation)
 //! - `ensure`  : silent on-demand daemon launcher for Desktop Agents / Skills (prints JSON `{url, mcp_url, token, pid}`)
 //! - `pull`    : pull voices / base / language packs from internal OBS `manifest.json` with resume + SHA256
+//! - `clone`   : generate a reference voice pack from local audio and text
 //! - `synth`   : one-shot CLI synthesis directly to a WAV file
 //! - `inspect` : inspect & verify any `.gsvpack` / `.refpack` / directory against SPEC v1
 //! - `stop`    : stop the running local daemon
@@ -20,6 +21,7 @@ use tracing::{info, Level};
 use umeko_local::audio::{encode_pcm16_wav, truncate_to_max_sec};
 use umeko_local::config::{default_data_dir, BackendKind, EngineConfig};
 use umeko_local::pack::{ObsDownloader, PackContainer, RefCache, VoiceMeta, VoiceRegistry};
+use umeko_local::reference::{clone_voice, CloneRequest};
 use umeko_local::runtime::{
     read_runtime_info, spawn_detached_daemon, stop_pid, InstanceLock, RuntimeInfo,
 };
@@ -113,6 +115,31 @@ enum Commands {
         /// Also pull Chinese RoBERTa INT8 base pack
         #[arg(long, default_value_t = true)]
         with_bert_zh: bool,
+    },
+
+    /// Encode a 3–10 second reference WAV and its transcript into a .refpack
+    Clone {
+        /// Reference PCM or float WAV file
+        #[arg(long)]
+        reference: PathBuf,
+        /// Transcript of the reference recording
+        #[arg(long)]
+        ref_text: String,
+        #[arg(long, value_parser = ["zh", "en", "ja", "ko", "yue"])]
+        ref_lang: String,
+        /// Shared .gsvpack used to synthesize with the new voice
+        #[arg(long)]
+        base_pack: PathBuf,
+        /// Reference encoder .clonepack for the selected shared base
+        #[arg(long)]
+        encoder_pack: PathBuf,
+        /// Destination .refpack. The filename stem is the voice slug
+        #[arg(long, short)]
+        output: PathBuf,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
     },
 
     /// One-shot CLI synthesis directly to a WAV file
@@ -347,6 +374,35 @@ async fn main() -> Result<()> {
                     "default_voice": reg.default_voice_name(),
                 }))?
             );
+        }
+
+        Commands::Clone {
+            reference,
+            ref_text,
+            ref_lang,
+            base_pack,
+            encoder_pack,
+            output,
+            name,
+            threads,
+        } => {
+            let config = EngineConfig {
+                cpu_threads: threads,
+                ..EngineConfig::default()
+            };
+            clone_voice(CloneRequest {
+                reference: &reference,
+                reference_text: &ref_text,
+                reference_language: &ref_lang,
+                encoder_pack: &encoder_pack,
+                base_pack: &base_pack,
+                output: &output,
+                name: name.as_deref(),
+                data_dir: &data_dir,
+                threads: config.effective_threads(),
+            })?;
+            let bytes = std::fs::metadata(&output)?.len();
+            println!("{}", serde_json::json!({"output": output, "bytes": bytes}));
         }
 
         Commands::Synth {

@@ -304,13 +304,20 @@ fn parse_stored_zip_index(buf: &[u8]) -> Result<HashMap<String, ZipSlice>> {
 
 /// Write a `ZIP_STORED` pack file from `(name, bytes)` pairs (used for tooling and tests).
 pub fn write_stored_pack(dest: impl AsRef<Path>, files: &[(&str, &[u8])]) -> Result<()> {
+    let file = File::create(dest.as_ref())
+        .with_context(|| format!("failed to create {}", dest.as_ref().display()))?;
+    write_stored_pack_to(file, files)
+}
+
+pub(crate) fn write_stored_pack_to(
+    writer: impl std::io::Write + std::io::Seek,
+    files: &[(&str, &[u8])],
+) -> Result<()> {
     use std::io::Write;
     use zip::write::SimpleFileOptions;
     use zip::{CompressionMethod, ZipWriter};
 
-    let f = File::create(dest.as_ref())
-        .with_context(|| format!("failed to create {}", dest.as_ref().display()))?;
-    let mut zw = ZipWriter::new(f);
+    let mut zw = ZipWriter::new(writer);
     let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
     for &(name, data) in files {
         zw.start_file(name, opts)?;

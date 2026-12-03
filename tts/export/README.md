@@ -29,6 +29,21 @@ uv run python acceptance.py --synthetic-smoke
 
 `requirements.txt` 可用于给已有上游环境补齐 ONNX 工具链。Smoke 使用合成权重验证四张图的导出、T2S INT8 量化、动态 KV 长度和 VITS 变速、ZIP 与目录模式、GSVC 校验和纯 ORT 合成。
 
+## 导出原生克隆编码器
+
+`export_clone.py` 从 GPT-SoVITS 源模型导出可复用的 `.clonepack`，供 `umeko-local clone` 使用。同一个共享底座导出一次即可。导出使用 Python 和 PyTorch，使用已生成的编码器包时只需 Rust 引擎。默认量化 HuBERT 的线性层，使用 `--fp32` 可保留语义编码器的 FP32 权重。
+
+对于 All-in-One 的 `base-v2proplus.gsvpack`，使用 [对应的官方 v2ProPlus 检查点](https://huggingface.co/lj1995/GPT-SoVITS/resolve/8f8857563c040d542de108a2c18b0425abd6c9c5/v2Pro/s2Gv2ProPlus.pth)。准备 [HuBERT 与 ERes2NetV2 预训练文件](https://huggingface.co/lj1995/GPT-SoVITS/tree/8f8857563c040d542de108a2c18b0425abd6c9c5) 后运行以下命令。
+
+```sh
+python tts/export/export_clone.py --gsv-root /path/to/GPT-SoVITS \
+  --base-pack ./models/tts/runtime/voices/base-v2proplus.gsvpack \
+  --sovits ./models/tts/s2Gv2ProPlus.pth \
+  --output ./models/tts/base-v2proplus.clonepack
+```
+
+默认在 GPT-SoVITS 的 `GPT_SoVITS/pretrained_models/` 下寻找 `chinese-hubert-base/` 和 `sv/pretrained_eres2netv2w24s4ep4.ckpt`，也可用 `--hubert-dir` 和 `--sv-checkpoint` 指定路径。
+
 ## 从录音导出音色
 
 已有共享底座时，可用 `clone_voice.py` 从新录音和转写生成 `.refpack`。生成音色只需与底座匹配的 SoVITS 源检查点，GPT 权重由现有底座提供。完整命令见 [参考音频克隆](../README.md#参考音频克隆)。

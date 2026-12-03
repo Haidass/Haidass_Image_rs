@@ -5,6 +5,7 @@ pub mod config;
 pub mod error;
 pub mod inference;
 pub mod pack;
+pub mod reference;
 pub mod runtime;
 pub mod scheduler;
 pub mod server;

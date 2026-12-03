@@ -290,3 +290,12 @@ narrator_female.refpack     # 通常 < 200 KB
 - `golden_bert.npy`（如中文）：`[1024, L_text]` float32
 - `golden_semantic.npy`：T2S greedy (`top_k=1`) 输出的 `pred_semantic`
 - `golden_pytorch.wav` vs `golden_onnx.wav`：用于 导出器 自检 ONNX 导出与原 PyTorch 数值/听感一致性，并供 推理引擎 跑端到端自动化对拍测试。
+
+## 原生克隆编码器包
+
+`.clonepack` 是同样使用 `ZIP_STORED` 的独立编码器包。`clone.json` 的 `schema_version` 为 1，记录 `arch`、`ge_dim`、`sovits_sha256`、频谱窗口参数和两个 ONNX 文件的 `sha256`。`sovits_sha256` 对应共享底座 `voice.json` 中的 `source_weight_sha256.sovits_weights.pth`。
+
+- `semantic.onnx` 接收已补零的 16 kHz 单声道 `audio16`（`float32 [1, N]`），返回 `semantic`（`int64 [L]`）。
+- `style.onnx` 接收 `spectrum`（`float32 [1, F, T]`）。Pro 系列同时接收 `fbank`（`float32 [1, U, 80]`）。输出 `ge` 为 `float32 [ge_dim]`。
+
+引擎把语义序列、风格向量和参考文本特征写入标准 GSVC v1 `.refpack`。合成时沿用同一共享 `.gsvpack`。
