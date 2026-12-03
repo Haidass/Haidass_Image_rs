@@ -1,0 +1,117 @@
+name: Package Umeko Embedding All-in-One
+
+'on':
+  workflow_dispatch:
+    inputs:
+      engine_tag:
+        description: Verified engine release tag with all three embedding Provider ZIPs
+        type: string
+        required: true
+        default: engine-v0.4.0
+
+permissions:
+  contents: write
+
+concurrency:
+  group: embedding-all-in-one-${{ inputs.engine_tag }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    name: Package and publish (${{ matrix.precision }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        precision: [bf16, int8]
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      ENGINE_TAG: ${{ inputs.engine_tag }}
+      PRECISION: ${{ matrix.precision }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.engine_tag }}
+          persist-credentials: false
+      - name: Reserve workspace for multi-gigabyte model files
+        shell: bash
+        run: |
+          set -euo pipefail
+          if (( $(df --output=avail -B1 . | tail -1) < 21000000000 )); then
+            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          fi
+          df -h .
+          (( $(df --output=avail -B1 . | tail -1) >= 17000000000 ))
+      - name: Verify release Provider archives and official weights
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$ENGINE_TAG" =~ ^engine-v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          gh release download "$ENGINE_TAG" --dir providers \
+            --pattern 'haidass-qwen3-embedding-*.zip' \
+            --pattern 'haidass-qwen3-embedding-*.zip.sha256'
+          (
+            cd providers
+            for platform in linux-x86_64 macos-arm64 windows-x86_64; do
+              sha256sum --check --strict "haidass-qwen3-embedding-$platform.zip.sha256"
+            done
+          )
+          unzip -p providers/haidass-qwen3-embedding-linux-x86_64.zip \
+            engines/linux-x86_64/haidass-embed > haidass-embed
+          chmod +x haidass-embed
+          python3 tools/umeko/fetch_embedding_checkpoint.py weights
+      - name: Prepare and smoke-test real weights
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ "$PRECISION" == int8 ]]; then
+            ./haidass-embed quantize --model-dir weights --output weights/qwen3-embedding-4b-int8.himg
+            args+=(--int8-file weights/qwen3-embedding-4b-int8.himg)
+            rm -- weights/*.safetensors
+          fi
+          printf '%s\n' '{"input":["向量检索","Local embedding package"],"dimensions":256}' |
+            ./haidass-embed embed --precision "$PRECISION" --model-dir weights "${args[@]}" > smoke.json
+          python3 - <<'PY'
+          import json
+          import math
+
+          result = json.load(open("smoke.json", encoding="utf-8"))
+          assert result["object"] == "list" and len(result["data"]) == 2
+          assert result["usage"]["total_tokens"] > 0
+          for index, row in enumerate(result["data"]):
+              assert row["index"] == index and len(row["embedding"]) == 256
+              assert math.isclose(math.hypot(*row["embedding"]), 1.0, abs_tol=3e-6)
+          PY
+      - name: Build bounded ZIP parts
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="umeko-embedding-4b-$PRECISION-${ENGINE_TAG#engine-}.zip"
+          python3 tools/umeko/pack_embedding_all_in_one.py \
+            --precision "$PRECISION" --model-dir weights \
+            --int8-file weights/qwen3-embedding-4b-int8.himg \
+            --provider-dir providers --engine-tag "$ENGINE_TAG" \
+            --output "dist/$name" --part-mib 1900
+          (
+            cd dist
+            sha256sum --check --strict "$name.parts.sha256"
+          )
+      - name: Upload the verified model pack
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=umeko-all-in-one-packages
+          names="dist/umeko-embedding-4b-$PRECISION-${ENGINE_TAG#engine-}.zip"
+          release_json=$(gh api "repos/$GH_REPO/releases/tags/$tag")
+          for file in "$names".part-* "$names".parts.sha256 "$names".sha256; do
+            name=${file##*/}
+            digest=$(jq -r --arg name "$name" '.assets[] | select(.name == $name) | .digest' <<< "$release_json")
+            if [[ -n "$digest" ]]; then
+              [[ "$digest" == "sha256:$(sha256sum "$file" | cut -d' ' -f1)" ]]
+            else
+              gh release upload "$tag" "$file"
+            fi
+          done

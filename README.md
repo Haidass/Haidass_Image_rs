@@ -48,6 +48,20 @@ curl "$UMEKO_BASE_URL/embeddings" -H "Authorization: Bearer $UMEKO_API_KEY" \
 
 Use `qwen3-embedding-4b-bf16` for BF16. The proxy's `GET /v1/models` lists the configured model aliases. The response provides OpenAI-style vector rows and token usage, with `encoding_format` set to `float` or `base64`. The Provider runs one local inference at a time to limit memory use.
 
+### Offline All-in-One
+
+The [All-in-One release](https://github.com/Haidass/Haidass_rs/releases/tag/umeko-all-in-one-packages) offers separate BF16 and INT8 archives. Each archive contains the weights for that precision, the official tokenizer, and the three platform-specific Provider ZIPs with native engines. Files ending in `.zip.part-*` are consecutive bytes of a single ZIP. Download every part of the same precision and version, verify the part checksums, then concatenate them in numeric order.
+
+```sh
+archive=umeko-embedding-4b-int8-v0.4.0.zip
+shasum -a 256 -c "$archive.parts.sha256"
+cat "$archive".part-* > "$archive"
+shasum -a 256 -c "$archive.sha256"
+unzip "$archive"
+```
+
+On Windows, run `copy /b part-001+part-002+part-003 output.zip` in Command Prompt, substituting the real ordered filenames and including every part. Compare `certutil -hashfile output.zip SHA256` to the downloaded ZIP checksum before extracting. Import the inner Provider ZIP for your platform and point its model directory to the extracted `weights` folder.
+
 ## Speech synthesis
 
 The [GPT-SoVITS engine](tts/README.md) runs v2, v2Pro, and v2ProPlus models on the CPU via ONNX Runtime. `umeko-local` can synthesize WAV files from the command line or serve the Umeko-compatible HTTP and MCP APIs on localhost. Python is required only for [exporting model packs](tts/export/README.md).
