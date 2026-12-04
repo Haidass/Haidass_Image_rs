@@ -1,0 +1,132 @@
+name: Export and Publish Umeko TTS Clonepack
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Target release tag
+        required: false
+        default: umeko-provider
+
+permissions:
+  contents: write
+
+jobs:
+  export-clonepack:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout Haidass_rs
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install export dependencies (CPU)
+        run: |
+          python -m pip install --upgrade pip
+          pip install --extra-index-url https://download.pytorch.org/whl/cpu \
+            "torch==2.8.0+cpu" \
+            "torchaudio==2.8.0+cpu" \
+            "transformers==4.55.4" \
+            "numpy>=1.24,<2" \
+            "onnx>=1.17,<2" \
+            "onnxruntime>=1.20,<2" \
+            "ml-dtypes>=0.5.4,<0.7" \
+            "scipy" \
+            "einops>=0.8,<1" \
+            "pyyaml>=6,<7" \
+            "soundfile>=0.12,<1" \
+            "librosa>=0.10,<1" \
+            "resampy>=0.4,<1" \
+            "tqdm>=4.65,<5" \
+            "tokenizers>=0.21,<0.22" \
+            "psutil>=6,<8"
+
+      - name: Download base-v2proplus.gsvpack from umeko-all-in-one-packages
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p work/src
+          gh release download umeko-all-in-one-packages \
+            --repo "${{ github.repository }}" \
+            --pattern "umkeo-tts.zip" \
+            --dir work/src
+          python - <<'PY'
+          import shutil, zipfile
+          from pathlib import Path
+
+          archive = Path("work/src/umkeo-tts.zip")
+          out = Path("work/src/base-v2proplus.gsvpack")
+          with zipfile.ZipFile(archive) as zf:
+              matches = [m for m in zf.namelist() if m.endswith("base-v2proplus.gsvpack")]
+              assert matches, "base-v2proplus.gsvpack not found inside umkeo-tts.zip"
+              member = matches[0]
+              print(f"Extracting {member}")
+              with zf.open(member) as src, out.open("wb") as dst:
+                  shutil.copyfileobj(src, dst)
+          archive.unlink()
+          print(f"Extracted {out} ({out.stat().st_size:,} bytes)")
+          PY
+
+      - name: Checkout upstream GPT-SoVITS at pinned commit
+        run: |
+          git init work/GPT-SoVITS
+          git -C work/GPT-SoVITS remote add origin https://github.com/RVC-Boss/GPT-SoVITS.git
+          git -C work/GPT-SoVITS fetch --depth 1 origin 1b47ca07ef43a284e0b8bd7f29d3e1e3ff76082a
+          git -C work/GPT-SoVITS checkout FETCH_HEAD
+
+      - name: Download HuggingFace pretrained checkpoints
+        run: |
+          set -euo pipefail
+          HF_BASE="https://huggingface.co/lj1995/GPT-SoVITS/resolve/8f8857563c040d542de108a2c18b0425abd6c9c5"
+          mkdir -p work/hf/chinese-hubert-base work/hf/sv
+          curl -fL --retry 3 -o work/hf/s2Gv2ProPlus.pth "$HF_BASE/v2Pro/s2Gv2ProPlus.pth"
+          curl -fL --retry 3 -o work/hf/chinese-hubert-base/config.json "$HF_BASE/chinese-hubert-base/config.json"
+          curl -fL --retry 3 -o work/hf/chinese-hubert-base/preprocessor_config.json "$HF_BASE/chinese-hubert-base/preprocessor_config.json"
+          curl -fL --retry 3 -o work/hf/chinese-hubert-base/pytorch_model.bin "$HF_BASE/chinese-hubert-base/pytorch_model.bin"
+          curl -fL --retry 3 -o work/hf/sv/pretrained_eres2netv2w24s4ep4.ckpt "$HF_BASE/sv/pretrained_eres2netv2w24s4ep4.ckpt"
+          ls -lh work/hf/s2Gv2ProPlus.pth work/hf/chinese-hubert-base/pytorch_model.bin work/hf/sv/pretrained_eres2netv2w24s4ep4.ckpt
+
+      - name: Export base-v2proplus.clonepack
+        run: |
+          mkdir -p dist
+          python tts/export/export_clone.py \
+            --gsv-root work/GPT-SoVITS \
+            --base-pack work/src/base-v2proplus.gsvpack \
+            --sovits work/hf/s2Gv2ProPlus.pth \
+            --hubert-dir work/hf/chinese-hubert-base \
+            --sv-checkpoint work/hf/sv/pretrained_eres2netv2w24s4ep4.ckpt \
+            --output dist/base-v2proplus.clonepack \
+            --threads 4
+
+      - name: Inspect clonepack size and generate SHA-256
+        run: |
+          python - <<'PY'
+          import hashlib, json, zipfile
+          from pathlib import Path
+
+          p = Path("dist/base-v2proplus.clonepack")
+          size = p.stat().st_size
+          digest = hashlib.sha256(p.read_bytes()).hexdigest()
+          Path("dist/base-v2proplus.clonepack.sha256").write_text(
+              f"{digest}  base-v2proplus.clonepack\n", encoding="utf-8"
+          )
+          print(f"base-v2proplus.clonepack: {size:,} bytes ({size / (1024*1024):.2f} MiB)")
+          print(f"SHA256: {digest}")
+          with zipfile.ZipFile(p) as zf:
+              for info in zf.infolist():
+                  print(f"  {info.filename:20s} {info.file_size:>12,d} bytes")
+              print("clone.json:", zf.read("clone.json").decode("utf-8"))
+          PY
+
+      - name: Upload base-v2proplus.clonepack to Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${{ inputs.release_tag }}" \
+            dist/base-v2proplus.clonepack \
+            dist/base-v2proplus.clonepack.sha256 \
+            --repo "${{ github.repository }}" \
+            --clobber
