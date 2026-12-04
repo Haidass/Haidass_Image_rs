@@ -43,14 +43,16 @@ Test whether the installed `umeko-local` binary supports native cloning:
   4. Import/update `umeko-tts-provider-latest.zip` into Umeko Desktop using the `umeko_desktop` provider management flow (keep existing `model_directory` and `engine_path`, refresh models, and preserve existing speech settings without touching unrelated providers).
   5. Re-run `"<engine_path>" clone --help` to confirm exit code 0, and clean up only the temporary download archives created during this upgrade.
 
-## Step 3: Locate the Clone Encoder Pack (`.clonepack`)
+## Step 3: Locate or Auto-Pull the Clone Encoder Pack (`.clonepack`)
 
-`umeko-local clone` requires the companion encoder pack `base-v2proplus.clonepack` matching `base-v2proplus.gsvpack`:
+`umeko-local clone` requires the companion encoder pack `base-v2proplus.clonepack` (~378 MiB, matching `base-v2proplus.gsvpack`):
 
-1. Check `<runtime>/base-v2proplus.clonepack`, `<runtime>/base/base-v2proplus.clonepack`, and `<runtime>/../base-v2proplus.clonepack` (or ask the user if they stored it elsewhere).
-2. If not found locally:
-   - Check `https://github.com/Haidass/Haidass_rs/releases/tag/umeko-provider` for a published `base-v2proplus.clonepack` (or `.zip` + `.sha256`); if available, ask the user for confirmation before downloading and verify its SHA-256.
-   - Otherwise, inform the user that `base-v2proplus.clonepack` is needed once per shared base and can be exported from GPT-SoVITS via `tts/export/export_clone.py` (see `tts/export/README.md#导出原生克隆编码器` in `Haidass/Haidass_rs`).
+1. Check `<runtime>/base-v2proplus.clonepack`, `<runtime>/base/base-v2proplus.clonepack`, and `<runtime>/../base-v2proplus.clonepack`. If already present, reuse it directly.
+2. If not found locally, automatically pull it from the official Release (`https://github.com/Haidass/Haidass_rs/releases/tag/umeko-provider`):
+   - Encoder pack: `https://github.com/Haidass/Haidass_rs/releases/download/umeko-provider/base-v2proplus.clonepack`
+   - Checksum: `https://github.com/Haidass/Haidass_rs/releases/download/umeko-provider/base-v2proplus.clonepack.sha256`
+   1. Download both files into a temporary path (or `<runtime>/base-v2proplus.clonepack.part`), verify the SHA-256 against `base-v2proplus.clonepack.sha256`, and atomically move it to `<runtime>/base-v2proplus.clonepack`.
+   2. Keep `<runtime>/base-v2proplus.clonepack` on disk so future voice clones run completely offline with zero re-download.
 
 ## Step 4: Clone the Reference Audio into `.refpack`
 
