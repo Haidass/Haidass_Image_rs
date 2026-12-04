@@ -36,6 +36,8 @@ jobs:
             "ml-dtypes>=0.5.4,<0.7" \
             "scipy" \
             "einops>=0.8,<1" \
+            "x-transformers>=2.0,<3" \
+            "torchmetrics==1.5.0" \
             "pyyaml>=6,<7" \
             "soundfile>=0.12,<1" \
             "librosa>=0.10,<1" \
